@@ -238,7 +238,9 @@ test("vision connection check transports only a tiny synthetic image and require
   }));
   const runtime = new OpenAICompatibleRuntime(config({ supportsVision: true }), ok.fetcher);
   await runtime.checkConnection();
-  assert.match(JSON.stringify(ok.requests[0].body), /data:image\/png;base64,/);
+  const request = JSON.stringify(ok.requests[0].body);
+  assert.match(request, /data:image\/png;base64,/);
+  assert.doesNotMatch(request, /"detail"/);
 
   const bad = queueFetch(assistantResponse({ content: "Looks good." }));
   const badRuntime = new OpenAICompatibleRuntime(config({ supportsVision: true }), bad.fetcher);
@@ -437,6 +439,7 @@ test("valid image tool results are protocol-paired and only sent when vision is 
   const imageIndex = messages.findIndex((message) =>
     message.role === "user" && JSON.stringify(message.content).includes("data:image/png;base64,"));
   assert.ok(toolIndex >= 0 && imageIndex > toolIndex);
+  assert.doesNotMatch(JSON.stringify(messages[imageIndex]), /"detail"/);
 
   const textOnly = queueFetch(assistantResponse({ calls: [toolCall("get_image", {})] }));
   const textRuntime = new OpenAICompatibleRuntime(config({ supportsVision: false }), textOnly.fetcher);

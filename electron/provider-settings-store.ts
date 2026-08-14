@@ -84,6 +84,8 @@ export interface AgentSettingsStoreOptions {
   configPath: string;
   secretPath: string;
   codec: SecretCodec;
+  /** Known platform capability used to avoid probing native credentials at startup. */
+  secureStorageAvailable?: boolean;
   env?: NodeJS.ProcessEnv;
   /** An explicitly selected config path must exist; absence is not a first run. */
   requireConfigFile?: boolean;
@@ -228,10 +230,12 @@ export class AgentSettingsStore {
   snapshot(): AgentProviderSettings {
     const effective = this.displayValues(this.fileConfig);
     const endpoint = this.endpointBinding(effective.baseUrl);
-    const secureKey = this.readSecureApiKey();
     const hasEnvironmentKey = Boolean(
       this.environmentApiKey && endpoint && endpoint === this.environmentApiKeyEndpoint,
     );
+    // An endpoint-bound environment key wins. Avoid decrypting an unused stored
+    // key, which can wake a native credential prompt before any key is needed.
+    const secureKey = hasEnvironmentKey ? undefined : this.readSecureApiKey();
     const hasSecureKey = Boolean(secureKey && endpoint && secureKey.endpoint === endpoint);
     return {
       available: !this.configurationBlocked,
@@ -246,7 +250,8 @@ export class AgentSettingsStore {
         : hasSecureKey
           ? "secure-storage"
           : "none",
-      secureStorageAvailable: this.options.codec.available(),
+      secureStorageAvailable:
+        this.options.secureStorageAvailable ?? this.options.codec.available(),
       configPath: this.options.configPath,
       ...(this.configError ? { configError: this.configError } : {}),
       environmentOverrides: this.environmentOverrides(),
@@ -492,7 +497,9 @@ export class AgentSettingsStore {
   }
 
   private readSecureApiKey(): { endpoint: string; value: string } | undefined {
-    if (!this.options.codec.available() || !existsSync(this.options.secretPath)) return undefined;
+    // File existence is cheap and avoids probing the native credential service
+    // when the user has never persisted a key.
+    if (!existsSync(this.options.secretPath) || !this.options.codec.available()) return undefined;
     try {
       const parsed = SecretSchema.parse(
         JSON.parse(readBounded(this.options.secretPath, MAX_SECRET_FILE_BYTES)),

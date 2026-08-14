@@ -17,7 +17,12 @@ const codec = (available = true): SecretCodec => ({
 });
 
 function fixture(
-  options: { codec?: SecretCodec; env?: NodeJS.ProcessEnv; secretPath?: string } = {},
+  options: {
+    codec?: SecretCodec;
+    env?: NodeJS.ProcessEnv;
+    secretPath?: string;
+    secureStorageAvailable?: boolean;
+  } = {},
 ) {
   const root = mkdtempSync(path.join(os.tmpdir(), "skill-recorder-provider-settings-"));
   const configPath = path.join(root, "agent-provider.json");
@@ -26,6 +31,9 @@ function fixture(
     configPath,
     secretPath,
     codec: options.codec ?? codec(),
+    ...(options.secureStorageAvailable === undefined
+      ? {}
+      : { secureStorageAvailable: options.secureStorageAvailable }),
     env: options.env ?? {},
   });
   return { root, configPath, secretPath, store };
@@ -46,6 +54,26 @@ test("settings default to Copilot with custom vision disabled", () => {
     assert.equal(settings.provider, "copilot");
     assert.equal(settings.vision, false);
     assert.equal(settings.destination.kind, "copilot-cloud");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a known native-storage capability avoids a startup credential probe", () => {
+  const { root, store } = fixture({
+    secureStorageAvailable: true,
+    codec: {
+      available: () => {
+        throw new Error("native credential service should not be probed");
+      },
+      encrypt: (value) => Buffer.from(value, "utf8"),
+      decrypt: () => {
+        throw new Error("no stored key should be decrypted");
+      },
+    },
+  });
+  try {
+    assert.equal(store.snapshot().secureStorageAvailable, true);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -103,6 +131,43 @@ test("environment values have explicit precedence without exposing the key", () 
     assert.deepEqual(snapshot.environmentOverrides, ["provider", "baseUrl", "model", "vision", "apiKey"]);
     assert.equal(snapshot.destination.kind, "loopback");
     assert.equal(JSON.stringify(snapshot).includes("environment-secret"), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an endpoint-bound environment key does not decrypt an unused stored key", () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "skill-recorder-provider-env-no-decrypt-"));
+  const configPath = path.join(root, "agent-provider.json");
+  const secretPath = path.join(root, "agent-provider.secrets.json");
+  const baseUrl = "http://127.0.0.1:11434/v1";
+  let decryptCalls = 0;
+  writeFileSync(secretPath, JSON.stringify({
+    version: 2,
+    endpoint: "http://127.0.0.1:11434/v1/chat/completions",
+    ciphertext: Buffer.from("unused-ciphertext", "utf8").toString("base64"),
+  }));
+  try {
+    const store = new AgentSettingsStore({
+      configPath,
+      secretPath,
+      codec: {
+        available: () => true,
+        encrypt: (value) => Buffer.from(value, "utf8"),
+        decrypt: () => {
+          decryptCalls += 1;
+          throw new Error("stored credential should not be touched");
+        },
+      },
+      env: {
+        SKILL_RECORDER_AGENT_PROVIDER: "openai-compatible",
+        SKILL_RECORDER_OPENAI_BASE_URL: baseUrl,
+        SKILL_RECORDER_MODEL: "env-model",
+        SKILL_RECORDER_OPENAI_API_KEY: "environment-secret",
+      },
+    });
+    assert.equal(store.snapshot().apiKeySource, "environment");
+    assert.equal(decryptCalls, 0);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

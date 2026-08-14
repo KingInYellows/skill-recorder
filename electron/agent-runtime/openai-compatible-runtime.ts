@@ -51,9 +51,10 @@ const SUPPORTED_IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp", 
 
 const CONNECTION_PROBE_TOOL = "skill_recorder_connection_probe";
 const CONNECTION_PROBE_NONCE = "synthetic-skill-recorder-probe-v1";
-// Public, synthetic 1x1 PNG. It contains no recording or user data.
+// Public, synthetic 16x16 PNG. It contains no recording or user data and is
+// large enough for strict compatible endpoints that reject one-pixel images.
 const CONNECTION_PROBE_PNG =
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAE0lEQVQ4jWNgGAWjYBSMAgYwAAAEEAABPVV/HQAAAABJRU5ErkJggg==";
 
 export interface OpenAICompatibleRuntimeConfig {
   /** API root such as https://example.com/v1 or http://127.0.0.1:1234/v1. */
@@ -114,7 +115,7 @@ interface ChatToolCall {
 
 type ChatUserContentPart =
   | { type: "text"; text: string }
-  | { type: "image_url"; image_url: { url: string; detail: "auto" } };
+  | { type: "image_url"; image_url: { url: string } };
 
 type ChatMessage =
   | { role: "system"; content: string }
@@ -689,7 +690,7 @@ function convertToolResult(
     imageBytes += bytes.byteLength;
     images.push({
       type: "image_url",
-      image_url: { url: `data:${item.mimeType};base64,${item.data}`, detail: "auto" },
+      image_url: { url: `data:${item.mimeType};base64,${item.data}` },
     });
   }
   if (imageBytes > limits.maxAggregateImageBytes) {
@@ -1191,7 +1192,7 @@ export class OpenAICompatibleRuntime implements AgentRuntime {
             { type: "text", text: prompt },
             {
               type: "image_url",
-              image_url: { url: `data:image/png;base64,${CONNECTION_PROBE_PNG}`, detail: "auto" },
+              image_url: { url: `data:image/png;base64,${CONNECTION_PROBE_PNG}` },
             },
           ]
         : prompt;

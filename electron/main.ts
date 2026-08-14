@@ -266,6 +266,10 @@ app.whenReady().then(async () => {
       encrypt: (value) => safeStorage.encryptString(value),
       decrypt: (value) => safeStorage.decryptString(value),
     },
+    // Windows and macOS provide native encrypted storage. Avoid probing the
+    // credential service during startup; Linux must still reject basic_text.
+    secureStorageAvailable:
+      process.platform === "linux" ? safeStorageIsUsable(safeStorage) : true,
     requireConfigFile: Boolean(configuredPath),
   });
   let runtime;
