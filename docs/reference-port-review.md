@@ -434,7 +434,7 @@ Maintenance and license implications:
 | macOS audio-capture privacy metadata | `87bc2c086e1d5d6e9894a3a71c72a0c5d081c748` | Local product wording, Builder and source-wrapper plist coverage, real macOS/TCC smoke test | `ed783f0` |
 | Strict compatible vision probe | `d20049903f1b35b5471eb02e8864c67c8213a2cc` | Omit optional detail, retain bounded image transport, use only a synthetic probe | `f7fe063` |
 | Native credential startup access | selected sub-hunks of `c350d8b95229d80eeaaaaa0e366c92dd973caeee` | Environment precedence without unused decrypt, existence-first access, Linux plaintext refusal, at-use availability checks | `f7fe063` |
-| Reference attribution and locally accurate documentation | `fb9a739a12662c9e723f42713368ebb0036b401d` through `c350d8b95229d80eeaaaaa0e366c92dd973caeee` | Microsoft baseline, pinned and moving reference SHAs, unofficial-fork statement, material-modification summary, no false release claims | `5630474` plus the final delta-review documentation commit |
+| Reference attribution and locally accurate documentation | `fb9a739a12662c9e723f42713368ebb0036b401d` through `c350d8b95229d80eeaaaaa0e366c92dd973caeee` | Microsoft baseline, pinned and moving reference SHAs, unofficial-fork statement, material-modification summary, no false release claims | `5630474`, `51c7c9f` |
 
 ## Explicit exclusions
 
