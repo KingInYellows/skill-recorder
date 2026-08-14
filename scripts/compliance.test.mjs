@@ -801,7 +801,7 @@ test("only supported release targets are packaged", () => {
   assert.equal(repoManifest.build.win.target, "nsis");
 });
 
-test("macOS packages declare desktop capture privacy usage", () => {
+test("macOS packages declare and verify desktop capture privacy usage", async () => {
   assert.match(
     repoManifest.build.mac.extendInfo.NSAudioCaptureUsageDescription,
     /screen-capture framework/,
@@ -809,6 +809,31 @@ test("macOS packages declare desktop capture privacy usage", () => {
   assert.match(
     repoManifest.build.mac.extendInfo.NSMicrophoneUsageDescription,
     /Narrate/,
+  );
+
+  const workflow = await readFile(
+    path.join(repoRoot, ".github", "workflows", "non-windows.yml"),
+    "utf8",
+  );
+  assert.match(
+    workflow,
+    /plists=\(release\/mac\*\/"Skill Recorder\.app"\/Contents\/Info\.plist\)/,
+    "privacy metadata verification must select the packaged root app, not a nested helper app",
+  );
+  assert.match(
+    workflow,
+    /test "\$\{#plists\[@\]\}" -eq 1/,
+    "privacy metadata verification must require exactly one packaged root app",
+  );
+  assert.match(
+    workflow,
+    /CFBundleIdentifier raw -o - "\$plist"\)" = "com\.skillrecorder\.app"/,
+    "privacy metadata verification must authenticate the root app identity",
+  );
+  assert.doesNotMatch(
+    workflow,
+    /find release -path '\*\/Contents\/Info\.plist'/,
+    "privacy metadata verification must not accept the first arbitrary nested app plist",
   );
 });
 

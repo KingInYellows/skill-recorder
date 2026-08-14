@@ -161,8 +161,11 @@ jobs:
       - name: Verify packaged macOS privacy metadata
         if: runner.os == 'macOS'
         run: |
-          plist="$(find release -path '*/Contents/Info.plist' -print -quit)"
-          test -n "$plist"
+          plists=(release/mac*/"Skill Recorder.app"/Contents/Info.plist)
+          test "${#plists[@]}" -eq 1
+          plist="${plists[0]}"
+          test -f "$plist"
           plutil -lint "$plist"
+          test "$(plutil -extract CFBundleIdentifier raw -o - "$plist")" = "com.skillrecorder.app"
           test -n "$(plutil -extract NSMicrophoneUsageDescription raw -o - "$plist")"
           test -n "$(plutil -extract NSAudioCaptureUsageDescription raw -o - "$plist")"
