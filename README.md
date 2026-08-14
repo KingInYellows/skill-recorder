@@ -4,7 +4,8 @@
 
 Skill Recorder captures a real work session on your screen: the clicks, the app and
 window switches, the pages you visit, and (if you want) your spoken narration. It then uses
-the **GitHub Copilot CLI** to reconstruct *what you actually did* as a clear **intent plus
+the configured provider — **GitHub Copilot by default**, or a reviewed OpenAI-compatible
+Chat Completions endpoint — to reconstruct *what you actually did* as a clear **intent plus
 an ordered list of steps**. From there, one step turns that single run into something an
 agent can reuse:
 
@@ -28,12 +29,19 @@ form can teach the agent to submit *all* of them.
 2. 🎛️ **Control.** While recording, a small always-on-top bar shows capture and
    microphone state. Mute, unmute, or switch mics on the fly, then finish, or discard
    (with a confirmation) if the take didn't go to plan.
-3. 🧠 **Analyze.** Click Analyze and GitHub Copilot reconstructs one overall intent and
-   an ordered list of steps. Review and edit until it reads right.
+3. 🧠 **Analyze.** Review the disclosed provider destination, then click Analyze to
+   reconstruct one overall intent and an ordered list of steps. Review and edit until it
+   reads right.
 4. ✨ **Create.** From an approved analysis, generate a reusable **Skill** and/or a
    scheduled **Automation**.
 
 ## Get started
+
+> **Fork status: DEVELOPMENT PREVIEW.** The provider-enabled KingInYellows edition is an
+> unofficial fork of Microsoft Skill Recorder. No fork release is published or claimed by
+> this branch. The Microsoft release instructions below describe the clean upstream product;
+> to evaluate this branch, use [Develop from source](#develop-from-source) and the
+> [sanitized test plan](docs/testing-custom-provider.md).
 
 Skill Recorder is published as a **source release**: one command downloads a pinned Node.js
 runtime, builds the exact release commit on your machine, and adds a **Skill Recorder (Source)**
@@ -77,15 +85,16 @@ This adds **Skill Recorder (Source)** shortcuts to your desktop and Start Menu.
 
 1. **Grant Screen Recording.** On first launch, macOS asks for Screen Recording permission;
    grant it and you're ready to record.
-2. **Record, Analyze, Create.** Do your task, then Analyze. The first time you Analyze,
-   Skill Recorder offers **Sign in to Copilot** if you aren't signed in yet.
+2. **Record, Analyze, Create.** Do your task, review the disclosed destination, then Analyze.
+   If Copilot is selected, Skill Recorder offers **Sign in to Copilot** when needed.
 
 To inspect the script before running it, set install options, update, or uninstall, see
 [`INSTALL.md`](INSTALL.md).
 
 > ⚠️ **Keep secrets out of your recordings.** Don't record, type, paste, or narrate
 > passwords, tokens, API keys, or other confidential info. Choosing *Analyze* sends
-> recording data to GitHub's cloud. Skill Recorder reminds you before every recording.
+> protected recording evidence to the provider destination shown in the app. Skill Recorder
+> reminds you before every recording.
 > Details in [What gets captured](#what-gets-captured).
 
 ---
@@ -95,10 +104,12 @@ To inspect the script before running it, set install options, update, or uninsta
 ## What gets captured
 
 Recording, storage, frame extraction, and optional narration transcription all happen
-**on your computer**; nothing leaves while you record. Only when you choose **Analyze**
-does Skill Recorder send the event timeline (window/document titles, URLs, and clipboard
-previews), extracted screen images, and narration text to GitHub's cloud for Copilot to
-process.
+**on your computer**; nothing leaves while you record. Provider requests begin only when you
+choose **Analyze**, submit analysis feedback, or start/refine a Skill or Automation plan, after
+the app discloses the active destination. Text evidence can include window/document titles,
+URLs, clipboard previews, terminal activity, narration, approved analysis, and plan feedback.
+Screen images are supplied only during analysis, when the selected runtime supports vision and
+the local redaction path returns protected bytes.
 
 The in-app "Records your screen and activity" panel spells out exactly what's collected:
 
@@ -132,7 +143,8 @@ assets, or releases must follow [`RELEASING.md`](RELEASING.md).
 
 ## Evals
 
-The Copilot **describer** and **builders** have a fixture-based eval suite; see
+The provider-neutral **describer** and **builders** have deterministic tests, while optional
+Copilot model-quality evals remain fixture-based; see
 [`evals/README.md`](evals/README.md).
 
 ```bash
@@ -146,6 +158,15 @@ npm run eval:builder    # score the skill/automation generalization
   uninstalling, and manual developer setup.
 - **[RELEASING.md](RELEASING.md):** maintainer release runbook.
 - **[evals/README.md](evals/README.md):** the describer / builder eval harness.
+- **[docs/provider-architecture.md](docs/provider-architecture.md):** runtime boundary and
+  workflow integration.
+- **[docs/provider-configuration.md](docs/provider-configuration.md):** endpoint, credential,
+  environment, and troubleshooting rules.
+- **[docs/privacy-and-data-flow.md](docs/privacy-and-data-flow.md):** captured-data paths and
+  destination disclosure.
+- **[docs/testing-custom-provider.md](docs/testing-custom-provider.md):** deterministic and
+  sanitized manual validation.
+- **[docs/threat-model.md](docs/threat-model.md):** security assets, boundaries, and controls.
 - **[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md):** licenses for bundled dependencies.
 
 ## Security
