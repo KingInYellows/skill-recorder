@@ -1,6 +1,6 @@
 # Reference Port Review
 
-Status: reviewed; implementation mappings are partially populated. A mapping remains **PENDING** until its corresponding local commit is created, reviewed, and tested.
+Status: reviewed; every adopted or adapted change group is mapped to a reviewed local implementation commit. Rejected and deferred groups intentionally have no implementation mapping.
 
 Review date: 2026-08-14
 
@@ -169,7 +169,7 @@ Reimplement the useful bounded tool loop and tests behind the local provider abs
 - Subject: `feat: enable vision and builders for custom providers`
 - Diff size: 8 files, 391 insertions, 34 deletions
 - Decision: **ADAPT**
-- Implementation commit: **PENDING**
+- Implementation commits: `0da2e05` (`refactor: introduce provider-neutral agent runtime`) and `bbf20f2` (`feat: route workflows through secure configured runtimes`)
 
 Files:
 
@@ -237,7 +237,7 @@ Keep custom-provider vision default-off. Require explicit enablement after speci
 - Subject: `feat: add secure custom model settings UI`
 - Diff size: 17 files, 2,099 insertions, 58 deletions
 - Decision: **ADAPT**
-- Implementation commit: **PENDING**
+- Implementation commit: `bbf20f2` (`feat: route workflows through secure configured runtimes`)
 
 Files:
 
@@ -350,7 +350,7 @@ Reject the commit wholesale. If a local macOS convenience build command is indep
 - Subject: `fix: restore macOS screen capture packaging`
 - Diff size: 3 files, 17 insertions, 1 deletion
 - Decision: **ADAPT**
-- Implementation commit: **PENDING**
+- Implementation commit: `ed783f0` (`ci: harden provider validation and packaging`)
 
 Files:
 
@@ -383,13 +383,13 @@ Manually port only the `NSAudioCaptureUsageDescription` entries and correspondin
 | Provider-owned runtime contracts and errors | `68a330140ab1ff8af71158f3bcd1ecf70794b008` | Stable local interfaces, abort-aware handlers, schema validation, lifecycle serialization | `0da2e05` |
 | Copilot adapter and regression tests | `68a330140ab1ff8af71158f3bcd1ecf70794b008` | Exact tool allowlist, disabled host Git operations, explicit approval-boundary tests | `0da2e05` |
 | Hardened OpenAI-compatible adapter | `aae92180ea5ab55fba2be3b2a8d6048b5cdc30fe`, `addac2bb2acabc9ffeb4f3a1ec467bb49f065dc3` | Manual redirect rejection; bounded request, response, history, tool-result, and image sizes; strict tool schema validation; real probe | `0da2e05` |
-| Analyze integration and disclosure | `aae92180ea5ab55fba2be3b2a8d6048b5cdc30fe` | Specific provider/destination/model/image disclosure and no stale phase claims | **PENDING** |
-| Vision tool transport | `addac2bb2acabc9ffeb4f3a1ec467bb49f065dc3` | Default-off, explicit opt-in, redaction before adapter calls, aggregate budgets, validated frame arguments | **PENDING** |
-| Provider-neutral builders | `68a330140ab1ff8af71158f3bcd1ecf70794b008`, `addac2bb2acabc9ffeb4f3a1ec467bb49f065dc3` | Final tools must be a deterministic subset of human-approved tools; malformed/unknown values fail closed | **PENDING** |
-| Secure provider settings backend | `ea5b23acda734b0dd7df32dff2fd9821f758a316` | Semantic reload validation, bounded secret reads, strict environment handling, authorized IPC sender, transactional activation/rollback | **PENDING** |
-| Minimal provider settings UI | Behavioral concepts only from `ea5b23acda734b0dd7df32dff2fd9821f758a316` | Existing visual system, keyboard-correct controls, async error recovery, no stored key in renderer | **PENDING** |
-| macOS audio-capture privacy metadata | `87bc2c086e1d5d6e9894a3a71c72a0c5d081c748` | Local product wording, Builder and source-wrapper plist coverage, real macOS/TCC smoke test | **PENDING** |
-| Reference attribution and locally accurate documentation | `fb9a739a12662c9e723f42713368ebb0036b401d` through `87bc2c086e1d5d6e9894a3a71c72a0c5d081c748` | Microsoft baseline, reference URL and exact SHAs, unofficial-fork statement, material-modification summary, no false release claims | **PENDING** |
+| Analyze integration and disclosure | `aae92180ea5ab55fba2be3b2a8d6048b5cdc30fe` | Specific provider/destination/model/image disclosure and no stale phase claims | `bbf20f2` |
+| Vision tool transport | `addac2bb2acabc9ffeb4f3a1ec467bb49f065dc3` | Default-off, explicit opt-in, redaction before adapter calls, aggregate budgets, validated frame arguments | `bbf20f2` |
+| Provider-neutral builders | `68a330140ab1ff8af71158f3bcd1ecf70794b008`, `addac2bb2acabc9ffeb4f3a1ec467bb49f065dc3` | Final tools must be a deterministic subset of human-approved tools; malformed/unknown values fail closed | `bbf20f2` |
+| Secure provider settings backend | `ea5b23acda734b0dd7df32dff2fd9821f758a316` | Semantic reload validation, bounded secret reads, strict environment handling, authorized IPC sender, transactional activation/rollback | `bbf20f2` |
+| Minimal provider settings UI | Behavioral concepts only from `ea5b23acda734b0dd7df32dff2fd9821f758a316` | Existing visual system, keyboard-correct controls, async error recovery, no stored key in renderer | `bbf20f2` |
+| macOS audio-capture privacy metadata | `87bc2c086e1d5d6e9894a3a71c72a0c5d081c748` | Local product wording, Builder and source-wrapper plist coverage, real macOS/TCC smoke test | `ed783f0` |
+| Reference attribution and locally accurate documentation | `fb9a739a12662c9e723f42713368ebb0036b401d` through `87bc2c086e1d5d6e9894a3a71c72a0c5d081c748` | Microsoft baseline, reference URL and exact SHAs, unofficial-fork statement, material-modification summary, no false release claims | `5630474` |
 
 ## Explicit exclusions
 
@@ -405,4 +405,4 @@ The local port must not include:
 
 ## Implementation mapping rule
 
-Every mapping in this document remains **PENDING** until a local implementation commit exists and has been reviewed and tested. When such commits are created, update only the relevant mapping with the exact local SHA. Do not map a reference commit to an implementation merely because its concepts were discussed or partially copied.
+Mappings are added only after the local implementation commit exists and the settled tree has been reviewed and tested. The table above now contains exact local SHAs for every adopted or adapted group; rejected and deferred groups remain unmapped by design. Do not map a future reference commit merely because its concepts were discussed or partially copied.
