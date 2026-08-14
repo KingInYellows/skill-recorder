@@ -12,7 +12,6 @@ import type {
 } from "../common/ipc";
 import { browserUrlProviderKind } from "./collectors/url-provider";
 import { resolveCopilotCliPath } from "./copilot-cli-path";
-import { sessionsRoot } from "./recorder/session-store";
 
 const require = createRequire(import.meta.url);
 
@@ -32,24 +31,23 @@ function checkCopilot(): CopilotInfo {
   // The app ships its own Copilot CLI in node_modules, so a global `copilot` on PATH is
   // optional — check the bundled binary first or one-liner installs look broken here.
   const p = resolveCopilotCliPath() ?? which("copilot");
-  return { ok: Boolean(p), path: p ?? null };
+  return { ok: Boolean(p) };
 }
 
 function checkActiveWindow(): ActiveWindowInfo {
   try {
     if (process.platform === "win32") {
-      const modulePath = require.resolve("koffi");
+      require.resolve("koffi");
       require("koffi");
-      return { ok: true, provider: "koffi", path: modulePath };
+      return { ok: true, provider: "koffi" };
     }
     const modulePath = require.resolve("get-windows");
-    return { ok: existsSync(modulePath), provider: "get-windows", path: modulePath };
-  } catch (err) {
+    return { ok: existsSync(modulePath), provider: "get-windows" };
+  } catch {
     return {
       ok: false,
       provider: "missing",
-      path: null,
-      error: err instanceof Error ? err.message : String(err),
+      error: "Active-window capture is unavailable.",
     };
   }
 }
@@ -82,7 +80,6 @@ export function runDoctor(): DoctorReport {
     copilotCli: checkCopilot(),
     activeWindow: checkActiveWindow(),
     browserUrl,
-    sessionsDir: sessionsRoot(),
     activeSources,
   };
 }

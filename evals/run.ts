@@ -21,6 +21,7 @@ import path from "node:path";
 import type { Analysis } from "../common/analysis";
 import { processSession } from "../electron/pipeline";
 import { Describer } from "../electron/describer/describer";
+import { createAgentRuntime } from "../electron/provider-runtime";
 import { judgeAnalysis, type JudgeResult } from "./judge";
 import { makeSessionMeta, materializeEvents, type Scenario } from "./scenario";
 import { scenarios } from "./scenarios/index";
@@ -97,9 +98,13 @@ async function main(): Promise<void> {
   if (flags.judge) console.error("semantic judge: ON");
   console.error(bar);
 
+  const runtime = createAgentRuntime({
+    provider: "copilot",
+    ...(flags.model ? { model: flags.model } : {}),
+  }, "DescriberEval");
   const describer = new Describer((p) => {
     if (p.message) process.stderr.write(`   · [${p.sessionId}] ${p.message}\n`);
-  });
+  }, runtime);
 
   const results: ScenarioResult[] = [];
   for (const scenario of selected) {
@@ -109,7 +114,12 @@ async function main(): Promise<void> {
     try {
       const dir = materialize(root, scenario);
       await processSession(dir);
-      const analysis: Analysis = await describer.analyze(scenario.id);
+      // Synthetic eval fixtures intentionally use an explicit identity text policy;
+      // production workflows always supply the mandatory scanner-built context.
+      const analysis: Analysis = await describer.analyze(scenario.id, {
+        redactText: (text) => text,
+        frameRedactor: null,
+      });
       res.stepCount = analysis.steps.length;
       res.intent = analysis.intent;
       res.score = scoreAnalysis(analysis, scenario.rubric);
@@ -130,6 +140,7 @@ async function main(): Promise<void> {
   }
 
   await describer.dispose();
+  await runtime.dispose();
 
   // Persist + summarize.
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");

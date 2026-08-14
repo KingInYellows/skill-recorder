@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - integration/provider
   pull_request:
 
 permissions:
@@ -26,7 +27,7 @@ jobs:
             dist_script: dist:win:arm64
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Validate source installer guardrails
         shell: powershell
@@ -46,6 +47,19 @@ jobs:
           } finally {
             Remove-Item Env:SKILL_RECORDER_COMMIT -ErrorAction SilentlyContinue
           }
+          $env:SKILL_RECORDER_COMMIT = "a" * 40
+          $env:SKILL_RECORDER_SOURCE_REPOSITORY = "untrusted-owner/skill-recorder"
+          try {
+            & .\install.ps1
+            throw "install.ps1 accepted a non-allowlisted source repository"
+          } catch {
+            if ($_.Exception.Message -notmatch "must be exactly") {
+              throw
+            }
+          } finally {
+            Remove-Item Env:SKILL_RECORDER_COMMIT -ErrorAction SilentlyContinue
+            Remove-Item Env:SKILL_RECORDER_SOURCE_REPOSITORY -ErrorAction SilentlyContinue
+          }
           if (
             $ErrorActionPreference -ne $beforeErrorPreference -or
             $ProgressPreference -ne $beforeProgressPreference
@@ -53,15 +67,42 @@ jobs:
             throw "install.ps1 leaked preference changes into the caller"
           }
 
-      - name: Test commit-pinned source installation
+      - name: Test checked-out candidate source installation
+        if: >-
+          github.repository == 'KingInYellows/skill-recorder' &&
+          (github.event_name == 'push' ||
+          github.event.pull_request.head.repo.full_name == 'KingInYellows/skill-recorder')
         shell: powershell
         env:
           SKILL_RECORDER_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
-          SKILL_RECORDER_INSTALL_ROOT: ${{ runner.temp }}\skill-recorder-source
+          SKILL_RECORDER_SOURCE_REPOSITORY: KingInYellows/skill-recorder
+          SKILL_RECORDER_INSTALL_ROOT: ${{ runner.temp }}\skill-recorder-candidate-source
           SKILL_RECORDER_NO_LAUNCH: "1"
         run: .\install.ps1
 
-      - uses: actions/setup-node@v4
+      - name: Resolve Microsoft clean-mirror source commit (external PR fallback)
+        if: >-
+          github.repository != 'KingInYellows/skill-recorder' ||
+          (github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name != 'KingInYellows/skill-recorder')
+        shell: pwsh
+        run: |
+          git fetch --no-tags --depth=1 https://github.com/microsoft/skill-recorder.git refs/heads/main
+          "SKILL_RECORDER_COMMIT=$(git rev-parse FETCH_HEAD)" >> $env:GITHUB_ENV
+
+      - name: Test commit-pinned Microsoft clean mirror (external PR fallback)
+        if: >-
+          github.repository != 'KingInYellows/skill-recorder' ||
+          (github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name != 'KingInYellows/skill-recorder')
+        shell: powershell
+        env:
+          SKILL_RECORDER_SOURCE_REPOSITORY: microsoft/skill-recorder
+          SKILL_RECORDER_INSTALL_ROOT: ${{ runner.temp }}\skill-recorder-clean-mirror-source
+          SKILL_RECORDER_NO_LAUNCH: "1"
+        run: .\install.ps1
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24.19.0
           architecture: ${{ matrix.arch }}
@@ -71,7 +112,7 @@ jobs:
         run: npm run check:lockfile
 
       - name: Cache compliance source downloads
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: .compliance-cache
           key: compliance-windows-${{ matrix.arch }}-${{ hashFiles('third_party/compliance-policy.json') }}
@@ -94,6 +135,12 @@ jobs:
 
       - name: Run tests
         run: npm test
+
+      - name: Typecheck optional evaluation harnesses
+        run: npm run typecheck:evals
+
+      - name: Run compliance policy tests
+        run: npm run compliance:test
 
       - name: Build
         run: npm run build

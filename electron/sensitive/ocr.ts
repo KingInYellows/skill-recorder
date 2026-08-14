@@ -25,8 +25,8 @@ function sharp(): SharpModule | null {
   if (sharpMod === undefined) {
     try {
       sharpMod = require("sharp") as SharpModule;
-    } catch (err) {
-      log.warn("sharp unavailable; OCR preprocessing disabled:", err instanceof Error ? err.message : err);
+    } catch {
+      log.warn("sharp is unavailable; OCR preprocessing is disabled.");
       sharpMod = null;
     }
   }
@@ -69,8 +69,8 @@ async function preprocessForOcr(image: string | Buffer): Promise<{ input: string
     if (scale <= 1) return { input: image, scale: 1 };
     const buffer = await pipeline.resize({ width: Math.round(target) }).grayscale().normalise().toBuffer();
     return { input: buffer, scale };
-  } catch (err) {
-    log.warn("OCR preprocessing failed; using raw image:", err instanceof Error ? err.message : err);
+  } catch {
+    log.warn("OCR preprocessing failed; using the bounded source image.");
     return { input: image, scale: 1 };
   }
 }
@@ -228,9 +228,9 @@ export class Ocr {
     try {
       const { data } = await worker.recognize(input, {}, { blocks: true });
       return wordsFrom(data as unknown as RawPage, scale);
-    } catch (err) {
-      log.warn("recognize failed:", err instanceof Error ? err.message : err);
-      throw err instanceof Error ? err : new Error(String(err));
+    } catch {
+      log.warn("OCR recognition failed; the frame will be withheld.");
+      throw new Error("OCR recognition failed.");
     } finally {
       this.release(worker);
     }

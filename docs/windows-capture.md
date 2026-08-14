@@ -33,7 +33,10 @@ Notes:
 2. **Windows PowerShell.** `powershell.exe` (Windows PowerShell 5.1, in-box on
    every Windows 10/11) is used to host the UI Automation URL reader. No install
    needed.
-3. **Copilot CLI** on `PATH` for the describer (`copilot`).
+3. **Provider access.** No global Copilot CLI is required: the reviewed Copilot
+   CLI package ships with the application. Using the Copilot provider still
+   requires a suitable signed-in account; an OpenAI-compatible provider instead
+   uses the configured Chat Completions endpoint.
 4. No system media package is needed for new recordings.
 
 ## Doctor signals

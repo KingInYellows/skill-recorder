@@ -1,17 +1,17 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
-import type { Tool } from "@github/copilot-sdk";
-
 import { AnalysisSubmissionSchema, type AnalysisSubmission } from "../../common/analysis";
 import { MEANINGFUL_EVENT_TYPES } from "../../common/correlation";
 import type { SessionBundle } from "../../common/bundle";
 import { NARRATION_FILE, type NarrationTranscript } from "../../common/narration";
 import type { RecEvent } from "../../common/types";
 import { readEvents } from "../frames/correlate";
-import type { FrameExtractor } from "../frames/extractor";
+import { resolveRetainedFramePath, type FrameExtractor } from "../frames/extractor";
 import type { FrameRedactor } from "../sensitive/frame-redact";
+import { protectProviderTextAtUse } from "../sensitive/provider-text-redaction";
 import { createLogger } from "../logger";
+import type { AgentTool } from "../agent-runtime/types";
 
 const log = createLogger("Describer/tools");
 
@@ -20,7 +20,7 @@ const log = createLogger("Describer/tools");
 export interface RedactionContext {
   /** Mask every detected raw value in an outgoing text string. */
   redactText: (text: string) => string;
-  /** Frame OCR + blur policy for get_frames, or null to serve frames unchanged. */
+  /** Frame OCR + blur policy for get_frames; null causes every frame to be withheld. */
   frameRedactor: FrameRedactor | null;
 }
 
@@ -31,8 +31,8 @@ export interface ToolContext {
   startedAt: number;
   /** Frame service, or null when the session has no video. */
   extractor: FrameExtractor | null;
-  /** Mutable redaction slot; `current` is set per turn (null = no redaction). */
-  redaction: { current: RedactionContext | null };
+  /** Mutable mandatory redaction slot, refreshed before every provider turn. */
+  redaction: { current: RedactionContext };
   /** Streamed to the UI as the agent works. */
   onProgress?: (message: string) => void;
   /** Called when the agent submits a (validated) analysis. */
@@ -40,12 +40,23 @@ export interface ToolContext {
 }
 
 const MAX_IMAGES_PER_CALL = 6;
+const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+const MAX_AGGREGATE_IMAGE_BYTES = 12 * 1024 * 1024;
 const MAX_STR = 2000;
 /** Cap rows returned by get_events so an un-windowed call can't dump the whole log. */
 const MAX_EVENTS = 500;
 
-const truncate = (v: unknown): unknown =>
-  typeof v === "string" && v.length > MAX_STR ? v.slice(0, MAX_STR) + "…[truncated]" : v;
+const truncate = (v: unknown, depth = 0): unknown => {
+  if (typeof v === "string") return v.length > MAX_STR ? `${v.slice(0, MAX_STR)}…[truncated]` : v;
+  if (depth >= 16) return "[nested data truncated]";
+  if (Array.isArray(v)) return v.slice(0, 100).map((item) => truncate(item, depth + 1));
+  if (v && typeof v === "object") {
+    return Object.fromEntries(
+      Object.entries(v).slice(0, 100).map(([key, value]) => [key, truncate(value, depth + 1)]),
+    );
+  }
+  return v;
+};
 
 function readBundle(sessionDir: string): SessionBundle | null {
   const p = path.join(sessionDir, "bundle.json");
@@ -68,18 +79,18 @@ function readNarration(sessionDir: string): NarrationTranscript | null {
 }
 
 /**
- * Build the custom in-process tools exposed to one Copilot session. Handlers run
- * in the Electron main process (dispatched over JSON-RPC by the SDK), read the
+ * Build the custom in-process tools exposed to one provider session. Handlers run
+ * in the Electron main process, read the
  * session's captured signals, and — for frames — return the JPEGs **inline** so
- * the model can see the screen without any `view`/`bash` tool. `submit_analysis`
+ * the model can see protected pixels without any `view`/`bash` tool. `submit_analysis`
  * captures guaranteed-structured output. The whole surface is sandboxed to the
  * one session dir.
  */
-export function createDescriberTools(ctx: ToolContext): Tool[] {
+export function createDescriberTools(ctx: ToolContext, visionEnabled = true): AgentTool[] {
   const { sessionDir, startedAt, extractor, onSubmit } = ctx;
   const progress = (m: string) => ctx.onProgress?.(m);
-  // Mask detected sensitive values in every outgoing text field (null slot = no-op).
-  const redact = (s: string): string => ctx.redaction.current?.redactText(s) ?? s;
+  const protect = (s: string): Promise<string> =>
+    protectProviderTextAtUse(s, ctx.redaction.current.redactText);
   const rel = (epoch: number) => Math.round(epoch - startedAt);
   const abs = (atMs: number) => startedAt + atMs;
   const sec = (atMs: number) => (atMs / 1000).toFixed(1);
@@ -88,12 +99,12 @@ export function createDescriberTools(ctx: ToolContext): Tool[] {
     return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
   };
 
-  const getTimeline: Tool = {
+  const getTimeline: AgentTool = {
     name: "get_timeline",
     description:
       "Return the segmented session timeline: ordered steps with their start time (atMs, ms since recording start), duration, app, urls, titles, commands, clipboard counts and markers. Call this first.",
     parameters: { type: "object", properties: {}, additionalProperties: false },
-    handler: () => {
+    handler: async () => {
       progress("Reading the timeline…");
       const bundle = readBundle(sessionDir);
       if (!bundle) {
@@ -119,11 +130,11 @@ export function createDescriberTools(ctx: ToolContext): Tool[] {
           summary: s.summary,
         })),
       };
-      return redact(JSON.stringify(view, null, 2));
+      return protect(JSON.stringify(view, null, 2));
     },
   };
 
-  const getEvents: Tool = {
+  const getEvents: AgentTool = {
     name: "get_events",
     description:
       "Return the raw event stream (with clipboard text, full titles, full URLs, commands). Optionally filter by `types` (e.g. [\"browser.url\",\"clipboard.change\"]) and/or a time window `fromMs`/`toMs` (atMs, ms since recording start). Defaults to the meaningful events across the whole session.",
@@ -136,7 +147,7 @@ export function createDescriberTools(ctx: ToolContext): Tool[] {
       },
       additionalProperties: false,
     },
-    handler: (raw) => {
+    handler: async (raw) => {
       const args = (raw ?? {}) as { types?: string[]; fromMs?: number; toMs?: number };
       const wanted = args.types && args.types.length ? new Set(args.types) : null;
       const from = typeof args.fromMs === "number" ? args.fromMs : -Infinity;
@@ -149,8 +160,8 @@ export function createDescriberTools(ctx: ToolContext): Tool[] {
       let events: RecEvent[];
       try {
         events = readEvents(path.join(sessionDir, "events.jsonl"));
-      } catch (err) {
-        return `Could not read events: ${err instanceof Error ? err.message : String(err)}`;
+      } catch {
+        return "The recorded events could not be safely read.";
       }
       const all = events
         .filter((e) => (wanted ? wanted.has(e.type) : MEANINGFUL_EVENT_TYPES.has(e.type)))
@@ -165,7 +176,7 @@ export function createDescriberTools(ctx: ToolContext): Tool[] {
       // of rows in one tool result. When truncated, tell the agent how to narrow.
       const rows = all.slice(0, MAX_EVENTS);
       const truncated = all.length > rows.length;
-      return redact(
+      return protect(
         JSON.stringify(
           {
             count: rows.length,
@@ -182,12 +193,12 @@ export function createDescriberTools(ctx: ToolContext): Tool[] {
     },
   };
 
-  const listFrames: Tool = {
+  const listFrames: AgentTool = {
     name: "list_frames",
     description:
       "List the screen frames already available for this session (file, atMs, source, reason). Returns an empty list when no video was recorded. Use get_frames to actually view frames.",
     parameters: { type: "object", properties: {}, additionalProperties: false },
-    handler: () => {
+    handler: async () => {
       progress("Listing available frames…");
       if (!extractor) return JSON.stringify({ hasVideo: false, frames: [] });
       const frames = extractor.manifest.map((f) => ({
@@ -196,11 +207,11 @@ export function createDescriberTools(ctx: ToolContext): Tool[] {
         source: f.source,
         reason: f.reason,
       }));
-      return JSON.stringify({ hasVideo: true, frames }, null, 2);
+      return protect(JSON.stringify({ hasVideo: true, frames }, null, 2));
     },
   };
 
-  const getFrames: Tool = {
+  const getFrames: AgentTool = {
     name: "get_frames",
     description:
       "Sample and VIEW the available 1 fps screen snapshots within a time window [fromMs, toMs] (atMs, ms since recording start) and return them inline as images. Optional `fps` can reduce sampling density but cannot add detail beyond the 1 fps capture. Optional `crop` {x,y,w,h} zooms a region. Use only where events are ambiguous.",
@@ -248,8 +259,8 @@ export function createDescriberTools(ctx: ToolContext): Tool[] {
           crop: args.crop,
           reason: args.reason ?? "describer:get_frames",
         });
-      } catch (err) {
-        log.warn("get_frames extract failed:", err instanceof Error ? err.message : err);
+      } catch {
+        log.warn("get_frames extraction failed; affected frames will be withheld.");
       }
 
       const inWindow = extractor.manifest.filter((f) => {
@@ -267,64 +278,74 @@ export function createDescriberTools(ctx: ToolContext): Tool[] {
         for (let i = 0; i < MAX_IMAGES_PER_CALL; i++) picks.push(inWindow[Math.round(i * stride)]);
       }
 
-      // Advanced protection: frames are the only image channel, so on-screen text
-      // must be OCR'd + blurred before any pixels are sent. Policy:
-      //   inactive          → serve raw frames (baseline behaviour).
-      //   active, not ready  → WITHHOLD frames (assets still loading) — never raw.
-      //   active, ready      → blur detected regions per frame; withhold on failure.
-      const redactor = ctx.redaction.current?.frameRedactor ?? null;
-      const protect = redactor?.active ?? false;
-      if (redactor?.active && !redactor.ready) {
+      // Frames are the only image channel, so no pixels may leave this tool unless
+      // the mandatory local redaction path is active and ready. Missing context,
+      // disabled protection, model setup, or a per-frame failure all fail closed.
+      const redactor = ctx.redaction.current.frameRedactor;
+      if (!redactor?.active || !redactor.ready) {
         return {
           textResultForLlm:
-            "Advanced protection is on but the on-device OCR model could not be made ready (it may still be downloading, or the download failed, for example when offline), so screen frames are being withheld for this window to avoid sending unredacted on-screen text. Proceeding on events and narration; frames become available once the model is ready.",
+            "Screen frames are being withheld because the on-device redaction path is disabled or not ready. Proceed using events and narration; no unredacted pixels were returned.",
           resultType: "success",
         };
       }
 
       const binaryResultsForLlm: { data: string; mimeType: string; type: "image"; description?: string }[] = [];
       let withheld = 0;
+      let aggregateImageBytes = 0;
       for (const f of picks) {
-        const file = path.join(sessionDir, "frames", f.file);
-        if (!existsSync(file)) continue;
+        const file = resolveRetainedFramePath(
+          path.join(sessionDir, "frames"),
+          f.file,
+          sessionDir,
+        );
+        if (!file) {
+          withheld++;
+          continue;
+        }
         try {
           let data: string;
-          if (protect && redactor) {
-            const buf = await redactor.redactFrame(file);
-            if (!buf) {
-              // Redaction failed for this frame — withhold it rather than serve raw.
-              withheld++;
-              continue;
-            }
-            data = buf.toString("base64");
-          } else {
-            data = readFileSync(file).toString("base64");
+          const buf = await redactor.redactFrame(file);
+          if (!buf) {
+            // Redaction failed for this frame — withhold it rather than serve raw.
+            withheld++;
+            continue;
           }
+          if (
+            buf.byteLength > MAX_IMAGE_BYTES ||
+            aggregateImageBytes + buf.byteLength > MAX_AGGREGATE_IMAGE_BYTES
+          ) {
+            withheld++;
+            continue;
+          }
+          aggregateImageBytes += buf.byteLength;
+          data = buf.toString("base64");
           binaryResultsForLlm.push({
             data,
             mimeType: "image/jpeg",
             type: "image",
-            description: `${sec(rel(f.tMs))}s (${f.source}) ${f.file}`,
+            description: await protect(`${sec(rel(f.tMs))}s (${f.source}) ${f.file}`),
           });
-        } catch (err) {
-          log.warn("frame read failed:", err instanceof Error ? err.message : err);
+        } catch {
+          withheld++;
+          log.warn("a protected frame could not be safely prepared and was withheld.");
         }
       }
-      const listing = inWindow.map((f) => `- ${sec(rel(f.tMs))}s ${f.file} (${f.source})`).join("\n");
+      const listing = picks.map((f) => `- ${sec(rel(f.tMs))}s ${f.file} (${f.source})`).join("\n");
       progress(`Attached ${binaryResultsForLlm.length} frame image(s) from ${sec(fromMs)}–${sec(toMs)}s.`);
-      const protectNote = protect
-        ? ` On-device Advanced protection blurred any detected sensitive on-screen text${withheld ? `; ${withheld} frame(s) were withheld because redaction failed` : ""}.`
-        : "";
+      const protectNote =
+        ` On-device protection processed every returned frame${withheld ? `; ${withheld} frame(s) were withheld because redaction failed` : ""}.`;
       return {
-        textResultForLlm:
+        textResultForLlm: await protect(
           `Frames in ${sec(fromMs)}–${sec(toMs)}s (${inWindow.length} total, ${binaryResultsForLlm.length} shown as images):\n${listing}${protectNote}`,
+        ),
         binaryResultsForLlm,
         resultType: "success",
       };
     },
   };
 
-  const getNarration: Tool = {
+  const getNarration: AgentTool = {
     name: "get_narration",
     description:
       "Return the user's spoken voice narration for this session as timestamped lines ([mm:ss] text). This is the user's own words describing what they are doing and why, so treat it as the most direct statement of intent and use it to name and order the steps. Optionally pass `query` to return only lines containing that text (case-insensitive). Returns a note when the user recorded no narration.",
@@ -338,25 +359,25 @@ export function createDescriberTools(ctx: ToolContext): Tool[] {
       },
       additionalProperties: false,
     },
-    handler: (raw) => {
+    handler: async (raw) => {
       const args = (raw ?? {}) as { query?: string };
       const transcript = readNarration(sessionDir);
       if (!transcript || transcript.segments.length === 0) {
         return "The user did not record any voice narration for this session.";
       }
-      progress(args.query ? `Searching narration for “${args.query}”…` : "Reading the voice narration…");
+      progress(args.query ? "Searching the voice narration…" : "Reading the voice narration…");
       const q = args.query?.trim().toLowerCase();
       const lines = transcript.segments
         .filter((s) => (q ? s.text.toLowerCase().includes(q) : true))
         .map((s) => `[${mmss(s.atMs)}] ${s.text}`);
       if (lines.length === 0) {
-        return `No narration lines match “${args.query}”. Call get_narration with no query to read the whole transcript.`;
+        return "No narration lines matched the query. Call get_narration with no query to read the whole transcript.";
       }
-      return redact(lines.join("\n"));
+      return protect(lines.join("\n"));
     },
   };
 
-  const submitAnalysis: Tool = {
+  const submitAnalysis: AgentTool = {
     name: "submit_analysis",
     description:
       "Submit your final structured analysis: the overall intent and the ordered list of steps. Call this exactly once when confident (and again on later turns after incorporating feedback).",
@@ -401,13 +422,12 @@ export function createDescriberTools(ctx: ToolContext): Tool[] {
       required: ["title", "intent", "steps"],
       additionalProperties: false,
     },
+    completesRun: true,
     handler: (raw) => {
       const parsed = AnalysisSubmissionSchema.safeParse(raw);
       if (!parsed.success) {
         return {
-          textResultForLlm:
-            "submit_analysis rejected — the payload did not match the schema. Fix these and call again:\n" +
-            parsed.error.issues.map((i) => `- ${i.path.join(".") || "(root)"}: ${i.message}`).join("\n"),
+          textResultForLlm: "submit_analysis rejected — the payload did not match the required schema.",
           resultType: "failure",
         };
       }
@@ -417,5 +437,7 @@ export function createDescriberTools(ctx: ToolContext): Tool[] {
     },
   };
 
-  return [getTimeline, getEvents, getNarration, listFrames, getFrames, submitAnalysis];
+  return visionEnabled
+    ? [getTimeline, getEvents, getNarration, listFrames, getFrames, submitAnalysis]
+    : [getTimeline, getEvents, getNarration, submitAnalysis];
 }

@@ -1,19 +1,23 @@
 import { z } from "zod";
 
 import { SkillArchitecture, slugifySkillName } from "./skill";
-import { migrateLegacyInputsToValues, renderValues, ValueSchema } from "./values";
+import {
+  migrateLegacyInputsToValues,
+  renderValues,
+  unresolvedTokens,
+  ValueSchema,
+} from "./values";
 
 /**
  * The Automation Builder's contract — the automation-flavoured sibling of
- * `skill.ts`. From an *approved* {@link Analysis} the multi-turn Copilot agent
+ * `skill.ts`. From an *approved* {@link Analysis} the configured provider session
  * first proposes a **plan** ({@link AutomationPlan}) — a **trigger** (a schedule
  * it proposes, refinable in natural language) plus the generalized, ordered
  * **steps** (each a natural-language prompt to the target agent) — which the user
- * refines. On confirmation the agent submits the final **built automation**
- * ({@link BuiltAutomation}), which is rendered to Scout's import JSON and written
- * into an importable bundle folder (Scout imports it; it is not auto-loaded like a
- * skill). Kept separate from `analysis.ts` (the builder's *input*); this is the
- * builder's *output*.
+ * refines. After review, the engine deterministically renders that exact plan as a
+ * {@link BuiltAutomation} and Scout import JSON with no post-review provider call.
+ * The bundle is imported by Scout rather than auto-loaded like a skill. Kept
+ * separate from `analysis.ts` (the builder's input); this is the builder's output.
  *
  * The recorder-side schedule mirrors Scout's three kinds but omits the redundant
  * top-level `hour`/`minute` mirror Scout's import schema also carries — the
@@ -30,21 +34,21 @@ export const TimeOfDaySchema = z.object({
 export type TimeOfDay = z.infer<typeof TimeOfDaySchema>;
 
 /** Days of the week the schedule fires on (0 = Sunday … 6 = Saturday). */
-export const DaysSchema = z.array(z.number().int().min(0).max(6));
+export const DaysSchema = z.array(z.number().int().min(0).max(6)).max(7);
 
 /** The generated schedule. One of Scout's three kinds; `naturalLanguage` is the
  *  human phrasing shown in the plan and refined by the user. */
 export const AutomationScheduleSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("single"),
-    naturalLanguage: z.string().default(""),
+    naturalLanguage: z.string().max(2_048).default(""),
     days: DaysSchema.default([]),
     /** The single time of day it runs. */
     time: TimeOfDaySchema,
   }),
   z.object({
     kind: z.literal("interval"),
-    naturalLanguage: z.string().default(""),
+    naturalLanguage: z.string().max(2_048).default(""),
     days: DaysSchema.default([]),
     /** Minutes between runs; must divide a day (1440) evenly. */
     intervalMinutes: z
@@ -59,10 +63,10 @@ export const AutomationScheduleSchema = z.discriminatedUnion("kind", [
   }),
   z.object({
     kind: z.literal("multi"),
-    naturalLanguage: z.string().default(""),
+    naturalLanguage: z.string().max(2_048).default(""),
     days: DaysSchema.default([]),
     /** Two or more times of day it runs. */
-    times: z.array(TimeOfDaySchema).min(1),
+    times: z.array(TimeOfDaySchema).min(1).max(24),
   }),
 ]);
 export type AutomationSchedule = z.infer<typeof AutomationScheduleSchema>;
@@ -76,7 +80,7 @@ export const AutomationTriggerSchema = z.object({
   type: AutomationTriggerType.default("schedule"),
   schedule: AutomationScheduleSchema,
   /** Natural-language condition to check before running (condition triggers only). */
-  condition: z.string().default(""),
+  condition: z.string().max(8_192).default(""),
   /** How often (minutes) to re-check the condition. */
   conditionCheckInterval: z.number().int().positive().optional(),
 });
@@ -85,9 +89,11 @@ export type AutomationTrigger = z.infer<typeof AutomationTriggerSchema>;
 /** One generalized step of the automation: a short label + the NL prompt the agent runs. */
 export const AutomationStepDraftSchema = z.object({
   /** Short label for the step, e.g. "Collect new leads". */
-  label: z.string().default(""),
+  label: z.string().max(512).default(""),
   /** The natural-language instruction to the target agent for this step. */
-  prompt: z.string(),
+  prompt: z.string().max(16_384).refine((prompt) => prompt.trim().length > 0, {
+    message: "Step prompts must not be empty.",
+  }),
 });
 export type AutomationStepDraft = z.infer<typeof AutomationStepDraftSchema>;
 
@@ -101,26 +107,26 @@ export const AutomationPlanSchema = z.preprocess(
   /** Target architecture this plan is written for. */
   architecture: SkillArchitecture,
   /** kebab-case automation id, e.g. "daily-lead-digest". */
-  name: z.string().transform(slugifySkillName),
+  name: z.string().max(256).transform(slugifySkillName),
   /** Human-friendly title, e.g. "Daily lead digest". */
-  title: z.string(),
+  title: z.string().max(512),
   /** What the automation does (becomes the automation `description`). */
-  description: z.string(),
+  description: z.string().max(4_096),
   /** Plain-language summary of what it does. */
-  summary: z.string().default(""),
+  summary: z.string().max(8_192).default(""),
   /** How the recorded specifics are generalized into a repeatable procedure. */
-  generalization: z.string().default(""),
+  generalization: z.string().max(8_192).default(""),
   /** The proposed trigger (schedule + optional condition). */
   trigger: AutomationTriggerSchema,
   /** Named fixed literals (URLs / paths / constants) the step prompts reference by
    *  `{{id}}`; substituted deterministically at export. */
-  values: z.array(ValueSchema).default([]),
+  values: z.array(ValueSchema).max(64).default([]),
   /** The generalized procedure, as ordered label + prompt steps. */
-  steps: z.array(AutomationStepDraftSchema).default([]),
+  steps: z.array(AutomationStepDraftSchema).max(256).default([]),
   /** Optional per-automation model override. */
-  model: z.string().default(""),
+  model: z.string().max(256).default(""),
   /** Built-in Scout skills the steps rely on (for the user's awareness). */
-  skillNames: z.array(z.string()).default([]),
+  skillNames: z.array(z.string().max(256)).max(128).default([]),
   }),
 );
 export type AutomationPlan = z.infer<typeof AutomationPlanSchema>;
@@ -132,37 +138,37 @@ export type AutomationPlan = z.infer<typeof AutomationPlanSchema>;
  */
 export const AutomationSubmissionSchema = z.object({
   /** kebab-case automation id. */
-  name: z.string().transform(slugifySkillName),
+  name: z.string().max(256).transform(slugifySkillName),
   /** The automation `description`. */
-  description: z.string().default(""),
+  description: z.string().max(4_096).default(""),
   triggerType: AutomationTriggerType.default("schedule"),
   schedule: AutomationScheduleSchema,
-  condition: z.string().default(""),
+  condition: z.string().max(8_192).default(""),
   conditionCheckInterval: z.number().int().positive().optional(),
-  model: z.string().default(""),
+  model: z.string().max(256).default(""),
   /** Fixed values substituted into the step prompts at export (the pill literals). */
-  values: z.array(ValueSchema).default([]),
+  values: z.array(ValueSchema).max(64).default([]),
   /** The generalized, ordered steps (each an NL prompt). */
-  steps: z.array(AutomationStepDraftSchema).min(1),
+  steps: z.array(AutomationStepDraftSchema).min(1).max(256),
 });
 export type AutomationSubmission = z.infer<typeof AutomationSubmissionSchema>;
 
 /** The full, persisted result of an automation build for a session. */
 export const BuiltAutomationSchema = z.object({
   version: z.literal(1),
-  sessionId: z.string(),
+  sessionId: z.string().max(128),
   kind: z.literal("automation"),
   architecture: SkillArchitecture,
-  name: z.string(),
-  description: z.string().default(""),
+  name: z.string().max(60),
+  description: z.string().max(4_096).default(""),
   triggerType: AutomationTriggerType,
   schedule: AutomationScheduleSchema,
-  condition: z.string().default(""),
+  condition: z.string().max(8_192).default(""),
   conditionCheckInterval: z.number().int().positive().optional(),
-  model: z.string().default(""),
-  steps: z.array(AutomationStepDraftSchema),
+  model: z.string().max(256).default(""),
+  steps: z.array(AutomationStepDraftSchema).max(256),
   /** Fixed values substituted into the step prompts at export (the pill literals). */
-  values: z.array(ValueSchema).default([]),
+  values: z.array(ValueSchema).max(64).default([]),
   /** The plan the automation was built from (for the UI / re-export). */
   plan: AutomationPlanSchema.nullable().default(null),
   createdAt: z.number(),
@@ -202,16 +208,40 @@ export function toBuiltAutomation(
  *  fully determines the bundle, so create can skip a second agent turn and honor the
  *  reviewed tiles exactly. Throws if the plan has no steps (a bundle needs ≥1). */
 export function planToAutomationSubmission(plan: AutomationPlan): AutomationSubmission {
+  const reviewed = AutomationPlanSchema.parse(plan);
+  if (reviewed.steps.length === 0) {
+    throw new Error("Add at least one reviewed step before creating the automation.");
+  }
+  const valueIds = reviewed.values.map((value) => value.id);
+  if (new Set(valueIds).size !== valueIds.length) {
+    throw new Error("Reviewed value identifiers must be unique.");
+  }
+  const tokenBearingText = [
+    reviewed.title,
+    reviewed.description,
+    reviewed.summary,
+    reviewed.generalization,
+    reviewed.trigger.schedule.naturalLanguage,
+    reviewed.trigger.condition,
+    ...reviewed.skillNames,
+    ...reviewed.values.map((value) => value.name),
+    ...reviewed.steps.flatMap((step) => [step.label, step.prompt]),
+  ].join("\n");
+  if (unresolvedTokens(tokenBearingText, reviewed.values).length > 0) {
+    throw new Error("The reviewed automation references a value token that is not declared.");
+  }
   return AutomationSubmissionSchema.parse({
-    name: plan.name,
-    description: plan.description,
-    triggerType: plan.trigger.type,
-    schedule: plan.trigger.schedule,
-    condition: plan.trigger.condition,
-    conditionCheckInterval: plan.trigger.conditionCheckInterval,
-    model: plan.model,
-    values: plan.values,
-    steps: plan.steps,
+    name: reviewed.name,
+    description: reviewed.description,
+    triggerType: reviewed.trigger.type,
+    schedule: reviewed.trigger.schedule,
+    condition: reviewed.trigger.condition,
+    conditionCheckInterval: reviewed.trigger.conditionCheckInterval,
+    // Provider-proposed model overrides are never exported. The target agent uses
+    // its configured default; recorded/model-authored plan content cannot override it.
+    model: "",
+    values: reviewed.values,
+    steps: reviewed.steps,
   });
 }
 

@@ -23,10 +23,6 @@ const OCR_LANGUAGE = "eng";
  *  analysis indefinitely. */
 const READY_TIMEOUT_MS = 30_000;
 
-function message(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
-
 /** Await `task`, but resolve after `ms` regardless, so a stuck/slow download can
  *  never block the caller past the deadline. Never rejects. */
 function settleWithTimeout(task: Promise<unknown>, ms: number): Promise<void> {
@@ -277,9 +273,10 @@ export class SensitiveModelManager {
       await this.buildAndWarmOcr(gen);
       if (gen === this.ocrGen) this.update({ ocr: "ready", progress: null });
       return { ok: true };
-    } catch (err) {
-      if (gen === this.ocrGen) this.update({ ocr: "error", progress: null, error: message(err) });
-      return { ok: false, error: message(err) };
+    } catch {
+      const error = "Advanced protection could not be prepared.";
+      if (gen === this.ocrGen) this.update({ ocr: "error", progress: null, error });
+      return { ok: false, error };
     }
   }
 
@@ -289,9 +286,10 @@ export class SensitiveModelManager {
       await this.buildAndWarmOcr(gen);
       if (gen === this.ocrGen) this.update({ ocr: "ready", error: null });
       return { ok: true };
-    } catch (err) {
-      if (gen === this.ocrGen) this.update({ ocr: "error", error: message(err) });
-      return { ok: false, error: message(err) };
+    } catch {
+      const error = "Advanced protection could not be prepared.";
+      if (gen === this.ocrGen) this.update({ ocr: "error", error });
+      return { ok: false, error };
     }
   }
 
@@ -351,9 +349,12 @@ export class SensitiveModelManager {
     );
     return run.then(
       () => ({ ok: true }) as SensitiveModelActionResult,
-      (err) => {
-        log.warn("could not persist advanced-protection settings:", message(err));
-        return { ok: false, error: message(err) } as SensitiveModelActionResult;
+      () => {
+        log.warn("could not persist advanced-protection settings");
+        return {
+          ok: false,
+          error: "Advanced-protection settings could not be saved.",
+        } as SensitiveModelActionResult;
       },
     );
   }

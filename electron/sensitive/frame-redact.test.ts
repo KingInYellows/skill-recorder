@@ -46,3 +46,17 @@ test("sensitiveFrameBoxes returns nothing for a clean frame", async () => {
   const words = [word("Public", 0), word("roadmap", 90), word("notes", 180)];
   assert.deepEqual(await sensitiveFrameBoxes(words, { width: 400, height: 60 }), []);
 });
+
+test("a per-frame secret detector failure propagates so the caller withholds the frame", async () => {
+  await assert.rejects(
+    sensitiveFrameBoxes([word("credential", 0)], {
+      width: 200,
+      height: 60,
+      secretScanner: async (_text, options) => {
+        assert.equal(options?.strict, true);
+        throw new Error("detector unavailable");
+      },
+    }),
+    /detector unavailable/,
+  );
+});

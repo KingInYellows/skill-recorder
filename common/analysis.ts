@@ -15,22 +15,22 @@ export type Confidence = z.infer<typeof Confidence>;
 /** One reconstructed action the user took, in order. */
 export const AnalysisStepSchema = z.object({
   /** Stable id assigned by the agent (e.g. "s1"); used to target feedback. */
-  id: z.string(),
+  id: z.string().max(128),
   /** Short past-tense label addressed to the user, e.g. "Searched Google for 'interesting articles'". */
-  title: z.string(),
+  title: z.string().max(512),
   /**
    * 1–3 sentences of what happened and why it matters, in the past tense and
    * addressed to the user (verb-first, e.g. "Opened the technical guide."), not
    * the third person ("The user…").
    */
-  detail: z.string(),
+  detail: z.string().max(8_192),
   /** Wall-clock epoch span (ms) this step covers, when known. */
   startMs: z.number().optional(),
   endMs: z.number().optional(),
   /** Apps involved (e.g. ["Microsoft Edge"]). */
-  apps: z.array(z.string()).default([]),
+  apps: z.array(z.string().max(512)).max(32).default([]),
   /** Free-text evidence refs the agent leaned on (events, urls, frame files). */
-  evidence: z.array(z.string()).default([]),
+  evidence: z.array(z.string().max(2_048)).max(64).default([]),
   confidence: Confidence.default("medium"),
 });
 export type AnalysisStep = z.infer<typeof AnalysisStepSchema>;
@@ -41,13 +41,13 @@ export type AnalysisStep = z.infer<typeof AnalysisStepSchema>;
  */
 export const AnalysisSubmissionSchema = z.object({
   /** Short 2–5 word label for lists/menus, e.g. "Research habit articles". */
-  title: z.string().default(""),
+  title: z.string().max(512).default(""),
   /** The user's overall goal, e.g. "Submit an expense report". */
-  intent: z.string(),
+  intent: z.string().max(8_192),
   intentConfidence: Confidence.default("medium"),
   /** Why the agent believes this is the intent (evidence-grounded), past tense, addressed to the user. */
-  intentRationale: z.string().default(""),
-  steps: z.array(AnalysisStepSchema).default([]),
+  intentRationale: z.string().max(8_192).default(""),
+  steps: z.array(AnalysisStepSchema).max(256).default([]),
 });
 export type AnalysisSubmission = z.infer<typeof AnalysisSubmissionSchema>;
 
@@ -57,10 +57,11 @@ export const FeedbackEntrySchema = z.object({
   revision: z.number().int(),
   at: z.number(),
   /** Natural-language feedback on the overall intent, if any. */
-  overall: z.string().optional(),
+  overall: z.string().max(65_536).optional(),
   /** Per-step natural-language notes. */
   steps: z
-    .array(z.object({ stepId: z.string(), note: z.string() }))
+    .array(z.object({ stepId: z.string().max(128), note: z.string().max(16_384) }))
+    .max(256)
     .default([]),
 });
 export type FeedbackEntry = z.infer<typeof FeedbackEntrySchema>;
@@ -68,20 +69,20 @@ export type FeedbackEntry = z.infer<typeof FeedbackEntrySchema>;
 /** The full, persisted analysis for a session. */
 export const AnalysisSchema = z.object({
   version: z.literal(1),
-  sessionId: z.string(),
+  sessionId: z.string().max(128),
   /** Bumped on every (re)analysis; revision 1 is the first pass. */
   revision: z.number().int(),
   createdAt: z.number(),
   /** Narration file version available when this analysis turn started. */
   narrationSourceUpdatedAt: z.number().nullable().default(null),
   /** Short 2–5 word label for lists/menus. Empty on analyses saved before titles existed. */
-  title: z.string().default(""),
-  intent: z.string(),
+  title: z.string().max(512).default(""),
+  intent: z.string().max(8_192),
   intentConfidence: Confidence,
-  intentRationale: z.string(),
-  steps: z.array(AnalysisStepSchema),
+  intentRationale: z.string().max(8_192),
+  steps: z.array(AnalysisStepSchema).max(256),
   /** Chronological log of feedback rounds applied so far. */
-  feedbackLog: z.array(FeedbackEntrySchema).default([]),
+  feedbackLog: z.array(FeedbackEntrySchema).max(256).default([]),
   /** User has accepted this analysis as correct — the artifact a Skill is built from. */
   approved: z.boolean().default(false),
   /** When the user approved it (epoch ms). */
@@ -95,6 +96,31 @@ export interface AnalysisFeedback {
   overall?: string;
   /** Per-step NL notes (only steps the user commented on). */
   steps: { stepId: string; note: string }[];
+}
+
+/** Strict renderer-controlled edit payload (session id is validated separately). */
+export const AnalysisEditPatchSchema = z
+  .object({
+    title: z.string().max(512).optional(),
+    intent: z.string().max(8_192).optional(),
+    steps: z.array(AnalysisStepSchema).max(256).optional(),
+  })
+  .strict();
+export type AnalysisEditPatch = z.infer<typeof AnalysisEditPatchSchema>;
+
+/** Apply a renderer edit and re-validate the complete persisted artifact. */
+export function applyAnalysisEdit(
+  prior: Analysis,
+  input: unknown,
+): Analysis {
+  const patch = AnalysisEditPatchSchema.parse(input);
+  const candidate: Analysis = { ...prior };
+  if (patch.title !== undefined) candidate.title = patch.title.trim();
+  if (patch.intent !== undefined && patch.intent.trim()) {
+    candidate.intent = patch.intent.trim();
+  }
+  if (patch.steps !== undefined) candidate.steps = patch.steps;
+  return AnalysisSchema.parse(candidate);
 }
 
 /** Build a full Analysis from an agent submission + engine-managed fields. */

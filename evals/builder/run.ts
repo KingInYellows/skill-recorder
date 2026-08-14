@@ -21,6 +21,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { AutomationBuilder } from "../../electron/automationbuilder/builder";
+import { createAgentRuntime } from "../../electron/provider-runtime";
 import type { AutomationPlan } from "../../common/automation";
 import { seedScenario } from "../lib/seed";
 import { builderScenarios } from "./scenarios";
@@ -79,9 +80,13 @@ async function main(): Promise<void> {
   console.error(`${selected.length} scenario(s) · sessions root: ${root}`);
   console.error(bar);
 
+  const runtime = createAgentRuntime({
+    provider: "copilot",
+    ...(flags.model ? { model: flags.model } : {}),
+  }, "AutomationBuilderEval");
   const builder = new AutomationBuilder((p) => {
     if (p.message) process.stderr.write(`   · [${p.sessionId}] ${p.message}\n`);
-  });
+  }, runtime);
 
   const results: Result[] = [];
   for (const scenario of selected) {
@@ -90,7 +95,10 @@ async function main(): Promise<void> {
     const res: Result = { id: scenario.id, title: scenario.title, ok: false, durationMs: 0 };
     try {
       seedScenario(root, scenario);
-      const plan = await builder.build({ sessionId: scenario.id, architecture: scenario.architecture });
+      const plan = await builder.build(
+        { sessionId: scenario.id, architecture: scenario.architecture },
+        (text) => text,
+      );
       res.plan = plan;
       res.score = scoreBuilder(stepsText(plan), scenario.rubric);
       res.ok = res.score.pass;
@@ -103,6 +111,7 @@ async function main(): Promise<void> {
   }
 
   await builder.dispose();
+  await runtime.dispose();
 
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const outFile = path.join(process.cwd(), "evals", "results", `builder-${stamp}.json`);

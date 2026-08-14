@@ -110,8 +110,8 @@ export class CorrelationEngine {
         path.join(this.sessionDir, "correlation.json"),
         JSON.stringify(result, null, 2),
       );
-    } catch (err) {
-      log.warn("failed to persist correlation.json:", err instanceof Error ? err.message : err);
+    } catch {
+      log.warn("failed to persist frame correlation metadata");
     }
   }
 }

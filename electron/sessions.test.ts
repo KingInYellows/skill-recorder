@@ -52,3 +52,22 @@ test("session size includes every artifact and deletion removes the whole direct
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("listSessions rejects a metadata id that disagrees with the safe directory name", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "skill-recorder-session-id-"));
+  const previousRoot = process.env.SKILL_RECORDER_SESSIONS_DIR;
+  process.env.SKILL_RECORDER_SESSIONS_DIR = root;
+  try {
+    const dir = path.join(root, "safe-directory");
+    await mkdir(dir);
+    await writeFile(
+      path.join(dir, "session.json"),
+      JSON.stringify({ id: "different-session", startedAt: 1, stoppedAt: 2 }),
+    );
+    assert.deepEqual(await listSessions(), []);
+  } finally {
+    if (previousRoot === undefined) delete process.env.SKILL_RECORDER_SESSIONS_DIR;
+    else process.env.SKILL_RECORDER_SESSIONS_DIR = previousRoot;
+    await rm(root, { recursive: true, force: true });
+  }
+});

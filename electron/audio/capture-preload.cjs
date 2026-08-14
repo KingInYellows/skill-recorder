@@ -31,7 +31,7 @@ function microphoneConstraints(deviceId) {
 
 function serializeError(error) {
   return {
-    message: error instanceof Error ? error.message : String(error),
+    message: error && typeof error.message === "string" ? error.message : String(error),
     name: error && typeof error.name === "string" ? error.name : "",
   };
 }
@@ -136,11 +136,19 @@ ipcRenderer.on("audio:start", async (_event, opts) => {
     };
     recorder.onstop = () => {
       // Wait for every queued chunk (including the final one) to be sent.
-      sendChain.then(() => {
-        const stopEpoch = requestedStopEpoch || epochNow();
-        cleanup();
-        ipcRenderer.send("audio:stopped", id, stopEpoch);
-      });
+      void sendChain
+        .then(() => {
+          const stopEpoch = requestedStopEpoch || epochNow();
+          cleanup();
+          ipcRenderer.send("audio:stopped", id, stopEpoch);
+        })
+        .catch((error) => {
+          const stopEpoch = requestedStopEpoch || epochNow();
+          const detail = serializeError(error);
+          cleanup();
+          ipcRenderer.send("audio:error", id, detail.message, detail.name);
+          ipcRenderer.send("audio:stopped", id, stopEpoch);
+        });
     };
     recorder.onerror = (e) => {
       const detail = serializeError((e && e.error) || e);

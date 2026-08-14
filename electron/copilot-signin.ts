@@ -41,7 +41,7 @@ function launch(file: string, args: string[], verbatim = false): void {
     windowsHide: false,
     windowsVerbatimArguments: verbatim,
   });
-  child.on("error", (err) => log.warn("terminal failed to start:", err.message));
+  child.on("error", () => log.warn("the sign-in terminal failed to start"));
   child.unref();
 }
 
@@ -80,9 +80,9 @@ export function openCopilotSignIn(): CopilotSignInResult {
     }
     log.info("opened a terminal for the bundled CLI's login command");
     return { ok: true, command };
-  } catch (err) {
-    const error = err instanceof Error ? err.message : String(err);
-    log.warn("could not open a terminal:", error);
+  } catch {
+    const error = "The sign-in terminal could not be opened.";
+    log.warn("the sign-in terminal could not be opened");
     return { ok: false, command, error };
   }
 }

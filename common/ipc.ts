@@ -1,16 +1,25 @@
-import type { Analysis, AnalysisFeedback, AnalysisStep, Confidence } from "./analysis";
+import { z } from "zod";
+
+import type { Analysis, AnalysisStep, Confidence } from "./analysis";
 import type { AutomationPlan, BuiltAutomation } from "./automation";
 import type { MicrophoneDevice } from "./microphone";
 import type { NarrationLanguage } from "./narration";
 import type { ScreenSource } from "./screen";
 import type { SensitiveReport } from "./sensitive";
-import type {
-  BuiltSkill,
+import {
   SkillArchitecture,
-  SkillPlan,
-  TargetPlacement,
+  type BuiltSkill,
+  type SkillPlan,
+  type TargetPlacement,
 } from "./skill";
 import type { RecorderState } from "./types";
+import type {
+  AgentProviderRevealResult,
+  AgentProviderSettings,
+  AgentProviderSettingsInput,
+  AgentProviderSettingsResult,
+  AgentProviderTestResult,
+} from "./provider-settings";
 
 export type {
   SensitiveCategory,
@@ -61,6 +70,19 @@ export interface SessionSummary {
     stepCount: number;
   } | null;
 }
+
+/** Minimal recorder-HUD aggregate. Exact validation prevents future Library
+ * fields (ids, titles, intent, paths) from drifting across this shared channel. */
+export const SessionCountsSchema = z
+  .object({
+    total: z.number().int().nonnegative(),
+    pending: z.number().int().nonnegative(),
+  })
+  .strict()
+  .refine((counts) => counts.pending <= counts.total, {
+    message: "Pending session count cannot exceed the total.",
+  });
+export type SessionCounts = z.infer<typeof SessionCountsSchema>;
 
 export type NarrationModelState = "missing" | "downloading" | "ready" | "error";
 export type NarrationPhase = "idle" | "loading" | "downloading" | "transcribing";
@@ -117,7 +139,7 @@ export interface AnalyzeResult {
   error?: string;
   /**
    * Present when the on-device pre-send scan redacted potentially sensitive
-   * details before the session was sent to GitHub Copilot — masked values in the
+   * details before the session was sent to the active provider — masked values in the
    * captured text, plus a count of on-screen regions blurred in frames. This is
    * purely informational — the analysis still ran and `ok` is unaffected. The
    * report carries only masked values + short redacted context, never raw values,
@@ -151,10 +173,25 @@ export interface SensitiveModelActionResult {
   error?: string;
 }
 
-/** Feedback payload sent from the renderer for a re-analysis round. */
-export interface AnalysisFeedbackInput extends AnalysisFeedback {
-  sessionId: string;
-}
+/** Strict, bounded feedback payload accepted before any provider-bound scan or turn. */
+export const AnalysisFeedbackInputSchema = z
+  .object({
+    sessionId: z.string().min(1).max(128),
+    overall: z.string().max(65_536).optional(),
+    steps: z
+      .array(
+        z
+          .object({
+            stepId: z.string().min(1).max(128),
+            note: z.string().max(16_384),
+          })
+          .strict(),
+      )
+      .max(256)
+      .default([]),
+  })
+  .strict();
+export type AnalysisFeedbackInput = z.infer<typeof AnalysisFeedbackInputSchema>;
 
 /** A direct edit to the analysis, applied without re-running the agent. Any subset
  *  of fields may be sent; the rest are left untouched. */
@@ -177,14 +214,17 @@ export interface SkillBuildProgress {
   message: string;
 }
 
-/** Start a build (or refine one) for a session's analysis. */
-export interface SkillBuildInput {
-  sessionId: string;
-  /** Target architecture (Scout or Cowork). */
-  architecture: SkillArchitecture;
-  /** Natural-language refinement for the current plan; omit for the first pass. */
-  feedback?: string;
-}
+/** Start or refine a Skill plan. Parsed before session gating or provider use. */
+export const SkillBuildInputSchema = z
+  .object({
+    sessionId: z.string().min(1).max(128),
+    /** Target architecture (Scout or Cowork). */
+    architecture: SkillArchitecture,
+    /** Natural-language refinement for the current plan; omit for the first pass. */
+    feedback: z.string().max(65_536).optional(),
+  })
+  .strict();
+export type SkillBuildInput = z.infer<typeof SkillBuildInputSchema>;
 
 /** Result of a propose/refine round: the plan to show the user. */
 export interface SkillPlanResult {
@@ -222,14 +262,17 @@ export interface AutomationBuildProgress {
   message: string;
 }
 
-/** Start an automation build (or refine one) for a session's analysis. */
-export interface AutomationBuildInput {
-  sessionId: string;
-  /** Target architecture (automations are Scout-only today). */
-  architecture: SkillArchitecture;
-  /** Natural-language refinement for the current plan; omit for the first pass. */
-  feedback?: string;
-}
+/** Start or refine an Automation plan. Parsed before session gating or provider use. */
+export const AutomationBuildInputSchema = z
+  .object({
+    sessionId: z.string().min(1).max(128),
+    /** Target architecture (automations are Scout-only today). */
+    architecture: SkillArchitecture,
+    /** Natural-language refinement for the current plan; omit for the first pass. */
+    feedback: z.string().max(65_536).optional(),
+  })
+  .strict();
+export type AutomationBuildInput = z.infer<typeof AutomationBuildInputSchema>;
 
 /** Result of a propose/refine round: the automation plan to show the user. */
 export interface AutomationPlanResult {
@@ -272,7 +315,6 @@ export interface StartOptions {
 export interface StopResult {
   ok: boolean;
   sessionId?: string;
-  sessionDir?: string;
   error?: string;
 }
 
@@ -360,7 +402,6 @@ export interface DebugBundleResult {
 
 export interface CopilotInfo {
   ok: boolean;
-  path: string | null;
 }
 
 /** Result of asking the app to open a terminal on the bundled CLI's sign-in command. */
@@ -389,7 +430,6 @@ export function isCopilotSignedOutError(error?: string | null): boolean {
 export interface ActiveWindowInfo {
   ok: boolean;
   provider: "koffi" | "get-windows" | "missing";
-  path: string | null;
   error?: string;
 }
 
@@ -416,7 +456,6 @@ export interface DoctorReport {
   copilotCli: CopilotInfo;
   activeWindow: ActiveWindowInfo;
   browserUrl: BrowserUrlInfo;
-  sessionsDir: string;
   activeSources: DoctorSource[];
 }
 
@@ -457,6 +496,7 @@ export const IPC = {
   updateAnalysis: "analyze:update",
   cancelAnalysis: "analyze:cancel",
   analyzeProgress: "analyze:progress",
+  sessionCounts: "sessions:counts",
   listSessions: "sessions:list",
   deleteSession: "sessions:delete",
   exportDebugBundle: "sessions:export-debug",
@@ -476,6 +516,12 @@ export const IPC = {
   closeLibrary: "ui:close-library",
   recordingControlsExpanded: "ui:recording-controls-expanded",
   fitRecorderHeight: "ui:fit-recorder-height",
+  agentSettings: "agent-settings:get",
+  agentSettingsSave: "agent-settings:save",
+  agentSettingsTest: "agent-settings:test",
+  agentSettingsReload: "agent-settings:reload",
+  agentSettingsReveal: "agent-settings:reveal",
+  agentSettingsChanged: "agent-settings:changed",
 } as const;
 
 /** Shape exposed on `window.skillRecorder` by the preload bridge. */
@@ -529,10 +575,10 @@ export interface SkillRecorderApi {
    *  panel rehydrate when an already-analyzed session is reopened (the live `review`
    *  from {@link analyze} is transient). Contains only masked values + counts. */
   getSensitiveReport(sessionId: string): Promise<SensitiveReport | null>;
-  /** Run the Copilot describer on a session (defaults to the last completed one).
+  /** Run the configured describer on a session (defaults to the last completed one).
    *  Runs an on-device sensitive-detail scan first and redacts any flagged values
-   *  from the text before it is sent — non-blocking; the analysis always proceeds
-   *  and any redaction is reported back in `review`. */
+   *  from text before it is sent. A scan failure blocks the provider call; frames
+   *  are locally redacted or withheld. Any redaction is reported in `review`. */
   analyze(sessionId?: string): Promise<AnalyzeResult>;
   /** Send NL feedback and re-analyze in the same multi-turn session. */
   analyzeFeedback(input: AnalysisFeedbackInput): Promise<AnalyzeResult>;
@@ -543,14 +589,15 @@ export interface SkillRecorderApi {
   /** Abort an in-flight analysis. */
   cancelAnalysis(sessionId: string): Promise<{ ok: boolean }>;
   onAnalyzeProgress(cb: (progress: AnalyzeProgress) => void): () => void;
+  /** Aggregate recording counts for the recorder HUD; contains no session data. */
+  sessionCounts(): Promise<SessionCounts>;
   /** All saved recordings, newest first, for the sessions library. */
   listSessions(): Promise<SessionSummary[]>;
   /** Permanently delete a saved recording and all its artifacts from disk. */
   deleteSession(sessionId: string): Promise<DeleteSessionResult>;
   /**
-   * Package a single recording (its whole session folder plus a generated
-   * diagnostics file) into a .zip the user picks a location for. The bundle
-   * contains private capture data; the renderer warns before calling this.
+   * Package metadata-only diagnostics into a .zip the user picks a location for.
+   * Captures, narration, provider configuration, and request content are excluded.
    */
   exportDebugBundle(sessionId: string): Promise<DebugBundleResult>;
   /**
@@ -598,4 +645,14 @@ export interface SkillRecorderApi {
   /** Fit the compact recorder window to its rendered content height (fire-and-forget)
    *  so the fixed-width HUD never shows dead space or clips a revealed row. */
   fitRecorderHeight(height: number): void;
+  /** Effective settings; API-key material never crosses this boundary. */
+  agentSettings(): Promise<AgentProviderSettings>;
+  /** Validate, activate, then transactionally persist provider settings. */
+  saveAgentSettings(input: AgentProviderSettingsInput): Promise<AgentProviderSettingsResult>;
+  /** Run only the provider's synthetic connection/tool probe. */
+  testAgentSettings(input: AgentProviderSettingsInput): Promise<AgentProviderTestResult>;
+  /** Safely re-read and activate the hand-edited non-secret JSON file. */
+  reloadAgentSettings(): Promise<AgentProviderSettingsResult>;
+  revealAgentSettings(): Promise<AgentProviderRevealResult>;
+  onAgentSettingsChanged(cb: (settings: AgentProviderSettings) => void): () => void;
 }

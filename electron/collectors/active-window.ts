@@ -115,6 +115,10 @@ export class ActiveWindowCollector implements Collector {
       const { readWindowsActiveWindow } = await import("./windows-active-window");
       return readWindowsActiveWindow();
     }
+    if (process.platform === "darwin") {
+      const { readMacosActiveWindow } = await import("./macos-active-window");
+      return readMacosActiveWindow(this.mode === "full" ? FULL : DEGRADED);
+    }
     const { activeWindow } = await import(GET_WINDOWS_PACKAGE) as GetWindowsModule;
     return activeWindow(this.mode === "full" ? FULL : DEGRADED);
   }
@@ -140,10 +144,10 @@ export class ActiveWindowCollector implements Collector {
     try {
       const win = await this.read();
       if (win) this.process(win);
-    } catch (err) {
+    } catch {
       if (!this.warned) {
         this.warned = true;
-        this.ctx?.log.warn("activeWindow failed:", err instanceof Error ? err.message : err);
+        this.ctx?.log.warn("active-window capture failed; diagnostic details were withheld");
       }
     } finally {
       this.polling = false;

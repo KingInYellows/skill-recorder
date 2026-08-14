@@ -26,6 +26,39 @@ $InstallRoot = $env:SKILL_RECORDER_INSTALL_ROOT
 $skipLaunch = $env:SKILL_RECORDER_NO_LAUNCH -eq "1"
 $createDesktopShortcut = $env:SKILL_RECORDER_NO_DESKTOP_SHORTCUT -ne "1"
 
+function Resolve-SourceRepository {
+  param([AllowNull()][string]$Candidate)
+
+  if ([string]::IsNullOrEmpty($Candidate)) {
+    $Candidate = "microsoft/skill-recorder"
+  }
+
+  switch -CaseSensitive ($Candidate) {
+    "microsoft/skill-recorder" {
+      return [pscustomobject]@{
+        Name = "microsoft/skill-recorder"
+        CacheKey = "microsoft-skill-recorder"
+        CodeloadBaseUri = "https://codeload.github.com/microsoft/skill-recorder"
+        WebBaseUri = "https://github.com/microsoft/skill-recorder"
+      }
+    }
+    "KingInYellows/skill-recorder" {
+      return [pscustomobject]@{
+        Name = "KingInYellows/skill-recorder"
+        CacheKey = "kinginyellows-skill-recorder"
+        CodeloadBaseUri = "https://codeload.github.com/KingInYellows/skill-recorder"
+        WebBaseUri = "https://github.com/KingInYellows/skill-recorder"
+      }
+    }
+    default {
+      throw (
+        "SKILL_RECORDER_SOURCE_REPOSITORY must be exactly " +
+        "'microsoft/skill-recorder' or 'KingInYellows/skill-recorder'."
+      )
+    }
+  }
+}
+
 function Write-Step {
   param([Parameter(Mandatory)][string]$Message)
   Write-Host "[Skill Recorder] $Message"
@@ -267,12 +300,29 @@ function Invoke-CheckedCommand {
   param(
     [Parameter(Mandatory)][string]$FilePath,
     [Parameter(Mandatory)][string[]]$Arguments,
-    [Parameter(Mandatory)][string]$Description
+    [Parameter(Mandatory)][string]$Description,
+    [switch]$SuppressOutput
   )
 
-  & $FilePath @Arguments
-  if ($LASTEXITCODE -ne 0) {
-    throw "$Description failed with exit code $LASTEXITCODE."
+  $exitCode = 1
+  if ($SuppressOutput) {
+    # Windows PowerShell promotes native stderr to ErrorRecord objects when the
+    # ambient preference is Stop. Temporarily keep those records non-terminating
+    # so the redirection can discard them without embedding their text in a catch.
+    $previousPreference = $ErrorActionPreference
+    try {
+      $ErrorActionPreference = "Continue"
+      & $FilePath @Arguments *> $null
+      $exitCode = $LASTEXITCODE
+    } finally {
+      $ErrorActionPreference = $previousPreference
+    }
+  } else {
+    & $FilePath @Arguments
+    $exitCode = $LASTEXITCODE
+  }
+  if ($exitCode -ne 0) {
+    throw "$Description failed with exit code $exitCode."
   }
 }
 
@@ -596,6 +646,9 @@ if ([string]::IsNullOrWhiteSpace($Commit) -or $Commit -notmatch "^[0-9a-fA-F]{40
 }
 
 $Commit = $Commit.ToLowerInvariant()
+$sourceRepository = Resolve-SourceRepository `
+  -Candidate $env:SKILL_RECORDER_SOURCE_REPOSITORY
+$expectedSourceUrl = "$($sourceRepository.WebBaseUri)/tree/$Commit"
 $architecture = Get-WindowsArchitecture
 
 if ([string]::IsNullOrWhiteSpace($InstallRoot)) {
@@ -625,6 +678,9 @@ if (Test-Path -LiteralPath $sourceDirectory -PathType Container) {
   if ([string]$metadata.commit -ne $Commit) {
     throw "Existing installation metadata does not match commit $Commit."
   }
+  if ([string]$metadata.sourceUrl -ne $expectedSourceUrl) {
+    throw "Existing installation metadata does not match the requested source repository."
+  }
   $lockHash = (Get-FileHash -LiteralPath (Join-Path $sourceDirectory "package-lock.json") -Algorithm SHA256).Hash.ToLowerInvariant()
   if ($lockHash -ne [string]$metadata.packageLockSha256) {
     throw "The existing installation's package-lock.json has changed."
@@ -641,9 +697,11 @@ if (Test-Path -LiteralPath $sourceDirectory -PathType Container) {
       -CacheRoot $cacheRoot
 
     Write-Step "Obtaining the exact source commit from GitHub."
-    $sourceArchive = Join-Path $cacheRoot "skill-recorder-$Commit.zip"
+    $sourceArchive = Join-Path $cacheRoot (
+      "skill-recorder-$($sourceRepository.CacheKey)-$Commit.zip"
+    )
     $sourceArchiveHash = Get-CachedDownload `
-      -Uri "https://codeload.github.com/microsoft/skill-recorder/zip/$Commit" `
+      -Uri "$($sourceRepository.CodeloadBaseUri)/zip/$Commit" `
       -CachePath $sourceArchive
     Assert-ZipArchive -Path $sourceArchive
 
@@ -683,7 +741,7 @@ if (Test-Path -LiteralPath $sourceDirectory -PathType Container) {
       NPM_CONFIG_ALLOW_SCRIPTS = $null
     }
     if ($machineNpmConfig) {
-      Write-Step "Applying this machine's npm configuration from $machineNpmConfig."
+      Write-Step "Applying this machine's npm configuration."
       $environmentOverrides["NPM_CONFIG_GLOBALCONFIG"] = $machineNpmConfig
     }
 
@@ -702,8 +760,17 @@ if (Test-Path -LiteralPath $sourceDirectory -PathType Container) {
 
     Push-Location $buildDirectory
     try {
-      $npmVersionOutput = @(& $runtime.Npm --version)
-      if ($LASTEXITCODE -ne 0 -or $npmVersionOutput.Count -eq 0) {
+      $npmVersionPreference = $ErrorActionPreference
+      try {
+        $ErrorActionPreference = "Continue"
+        $npmVersionOutput = @(
+          & $runtime.Npm --version --loglevel=silent --logs-max=0 2>$null
+        )
+        $npmVersionExitCode = $LASTEXITCODE
+      } finally {
+        $ErrorActionPreference = $npmVersionPreference
+      }
+      if ($npmVersionExitCode -ne 0 -or $npmVersionOutput.Count -eq 0) {
         throw "Could not determine the bundled npm version."
       }
       $npmVersion = ([string]$npmVersionOutput[0]).Trim()
@@ -720,14 +787,9 @@ if (Test-Path -LiteralPath $sourceDirectory -PathType Container) {
 
       Write-Step (
         "Installing lockfile-pinned dependencies through the configured npm registry. " +
-        "Deprecation notices from transitive tooling do not by themselves mean installation failed."
+        "Package-manager diagnostics are withheld to keep registry configuration private."
       )
-      $registryOutput = @(& $runtime.Npm config get registry)
-      $effectiveRegistry = "the configured npm registry"
-      if ($LASTEXITCODE -eq 0 -and $registryOutput.Count -gt 0) {
-        $effectiveRegistry = ([string]$registryOutput[-1]).Trim()
-        Write-Step "Dependencies will be downloaded from $effectiveRegistry."
-      }
+      Write-Step "Dependencies will be downloaded through the configured npm registry."
       $global:LASTEXITCODE = 0
 
       try {
@@ -737,14 +799,17 @@ if (Test-Path -LiteralPath $sourceDirectory -PathType Container) {
             "ci",
             "--no-audit",
             "--no-fund",
+            "--loglevel=silent",
+            "--logs-max=0",
             "--ignore-scripts=false",
             "--dangerously-allow-all-scripts=false",
             "--strict-allow-scripts"
           ) `
-          -Description "npm ci"
+          -Description "npm ci" `
+          -SuppressOutput
       } catch {
         throw (
-          "$($_.Exception.Message) Dependencies were requested from $effectiveRegistry. " +
+          "npm ci failed. Dependencies were requested through the configured npm registry. " +
           "If your network blocks that registry, configure a compatible mirror for this " +
           "machine with 'npm config set registry <url> --location=global' and run the " +
           "installer again. The lockfile's integrity hashes are verified whichever " +
@@ -783,14 +848,16 @@ if (Test-Path -LiteralPath $sourceDirectory -PathType Container) {
       Write-Step "Validating dependency licenses and notices."
       Invoke-CheckedCommand `
         -FilePath $runtime.Npm `
-        -Arguments @("run", "compliance:licenses") `
-        -Description "license validation"
+        -Arguments @("--loglevel=silent", "--logs-max=0", "run", "compliance:licenses") `
+        -Description "license validation" `
+        -SuppressOutput
 
       Write-Step "Building Skill Recorder locally."
       Invoke-CheckedCommand `
         -FilePath $runtime.Npm `
-        -Arguments @("run", "build") `
-        -Description "local source build"
+        -Arguments @("--loglevel=silent", "--logs-max=0", "run", "build") `
+        -Description "local source build" `
+        -SuppressOutput
     } finally {
       foreach ($entry in $originalEnvironment.GetEnumerator()) {
         [Environment]::SetEnvironmentVariable(
@@ -825,7 +892,7 @@ if (Test-Path -LiteralPath $sourceDirectory -PathType Container) {
       schemaVersion = 1
       distributionMode = "source-local-build"
       commit = $Commit
-      sourceUrl = "https://github.com/microsoft/skill-recorder/tree/$Commit"
+      sourceUrl = $expectedSourceUrl
       sourceArchiveSha256 = $sourceArchiveHash
       packageLockSha256 = (Get-FileHash -LiteralPath (Join-Path $buildDirectory "package-lock.json") -Algorithm SHA256).Hash.ToLowerInvariant()
       electronExecutableSha256 = (Get-FileHash -LiteralPath $buildElectron -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -845,7 +912,7 @@ if (Test-Path -LiteralPath $sourceDirectory -PathType Container) {
     try {
       Remove-DirectoryTree -Path $stagingDirectory
     } catch {
-      Write-Warning "Could not remove temporary installation files at ${stagingDirectory}: $($_.Exception.Message)"
+      Write-Warning "Temporary installation files could not be fully removed."
     }
   }
 }
@@ -883,7 +950,7 @@ try {
     -SourceDirectory $sourceDirectory `
     -ElectronExecutable $electronExecutable
 } catch {
-  Write-Warning "Could not create the Start Menu shortcut: $($_.Exception.Message)"
+  Write-Warning "The Start Menu shortcut could not be created."
 }
 
 if ($createDesktopShortcut) {
@@ -893,7 +960,7 @@ if ($createDesktopShortcut) {
       -SourceDirectory $sourceDirectory `
       -ElectronExecutable $electronExecutable
   } catch {
-    Write-Warning "Could not create the desktop shortcut: $($_.Exception.Message)"
+    Write-Warning "The desktop shortcut could not be created."
   }
 }
 

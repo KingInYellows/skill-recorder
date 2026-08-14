@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { SkillPlanSchema } from "../../common/skill";
+import { FakeAgentRuntime } from "../test-support/fake-agent-runtime";
 import { SkillBuilder } from "./builder";
 
 test("skill creation rejects a placement unsupported by the plan architecture", async () => {
-  const builder = new SkillBuilder(() => undefined);
+  const builder = new SkillBuilder(() => undefined, new FakeAgentRuntime());
   const plan = SkillPlanSchema.parse({
     architecture: "cowork",
     name: "reviewed-skill",

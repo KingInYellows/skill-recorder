@@ -126,7 +126,10 @@ async function summarize(root: string, name: string): Promise<SessionSummary | n
   } catch {
     return null; // not a valid session dir
   }
-  if (!meta?.id) return null;
+  if (!meta?.id || meta.id !== name) {
+    log.warn("ignored a session whose metadata id did not match its directory");
+    return null;
+  }
 
   const [
     analysis,
@@ -145,17 +148,16 @@ async function summarize(root: string, name: string): Promise<SessionSummary | n
       loadNarration(dir),
       exists(path.join(dir, "skill.json")),
       exists(path.join(dir, "built-automation.json")),
-      sessionDirectorySize(dir).catch((error) => {
-        log.warn(
-          `could not measure session ${name}:`,
-          error instanceof Error ? error.message : String(error),
-        );
+      sessionDirectorySize(dir).catch(() => {
+        log.warn("could not measure a session directory");
         return null;
       }),
   ]);
 
   return {
-    id: meta.id,
+    // Directory enumeration established this as a safe path segment; never let
+    // mutable metadata replace the filesystem identity returned to the renderer.
+    id: name,
     startedAt: meta.startedAt ?? null,
     stoppedAt: meta.stoppedAt ?? null,
     durationMs: meta.startedAt && meta.stoppedAt ? meta.stoppedAt - meta.startedAt : null,

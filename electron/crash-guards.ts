@@ -14,17 +14,11 @@ type Logger = ReturnType<typeof createLogger>;
  * Returns a disposer that removes the handlers (used by tests).
  */
 export function installCrashGuards(log: Logger): () => void {
-  const onUncaughtException = (err: unknown) => {
-    log.error(
-      "uncaught exception (contained):",
-      err instanceof Error ? (err.stack ?? err.message) : String(err),
-    );
+  const onUncaughtException = (_err: unknown) => {
+    log.error("uncaught exception contained; diagnostic details were withheld");
   };
-  const onUnhandledRejection = (reason: unknown) => {
-    log.error(
-      "unhandled rejection (contained):",
-      reason instanceof Error ? (reason.stack ?? reason.message) : String(reason),
-    );
+  const onUnhandledRejection = (_reason: unknown) => {
+    log.error("unhandled rejection contained; diagnostic details were withheld");
   };
 
   process.on("uncaughtException", onUncaughtException);

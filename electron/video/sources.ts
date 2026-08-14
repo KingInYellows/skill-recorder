@@ -142,15 +142,14 @@ export class ScreenSourceService {
         this.preference = resolved.preference;
         try {
           await this.persistPreferences();
-        } catch (error) {
-          this.settingsError =
-            `Could not save the restored screen selection: ${errorMessage(error)}`;
+        } catch {
+          this.settingsError = "Could not save the restored screen selection.";
         }
       }
-    } catch (error) {
+    } catch {
       this.sources = [];
-      this.settingsError = `Could not list screens: ${errorMessage(error)}`;
-      log.warn(this.settingsError);
+      this.settingsError = "Could not list screens.";
+      log.warn("screen sources could not be listed; diagnostic details were withheld");
     }
     if (emit) this.emitSettings();
   }
@@ -164,9 +163,8 @@ export class ScreenSourceService {
       this.preference = readPreferences(raw).screen;
     } catch (error) {
       if (isNodeError(error) && error.code === "ENOENT") return;
-      this.settingsError =
-        `Saved screen preferences could not be read: ${errorMessage(error)}`;
-      log.warn(this.settingsError);
+      this.settingsError = "Saved screen preferences could not be read.";
+      log.warn("saved screen preferences could not be read");
     }
   }
 
@@ -191,10 +189,10 @@ export class ScreenSourceService {
   }
 
   private settingsFailure(
-    error: unknown,
+    _error: unknown,
     prefix: string,
   ): ScreenSettingsResult {
-    const message = `${prefix}: ${errorMessage(error)}`;
+    const message = `${prefix}.`;
     this.settingsError = message;
     this.emitSettings();
     return { ok: false, status: this.settings(), error: message };
@@ -246,8 +244,4 @@ function readPreferences(value: unknown): StoredPreferences {
 
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {
   return error instanceof Error;
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
