@@ -13,10 +13,11 @@
 - Reference branch: `provider/openai-compatible`
 - Pinned review SHA: `87bc2c086e1d5d6e9894a3a71c72a0c5d081c748`
 - Branch head observed at the start of this port: `87bc2c086e1d5d6e9894a3a71c72a0c5d081c748`
+- Branch head observed at the final pre-submission fetch: `c350d8b95229d80eeaaaaa0e366c92dd973caeee`
 - Merge base: `c7f2fe4402527a0eb7f4fc1b653bf438229bac61`
 - License: MIT, as recorded by the reference repository.
 
-The branch head and pinned SHA were fetched and resolved separately. Their equality at the start of this review does not make the moving branch an immutable source anchor.
+The branch head and pinned SHA were fetched and resolved separately. Their equality at the start of this review did not make the moving branch an immutable source anchor; the two later commits were separately reviewed without replacing the pinned SHA.
 
 ## Relevant reference commits
 
@@ -30,8 +31,10 @@ The branch head and pinned SHA were fetched and resolved separately. Their equal
 | `ea5b23a` | `feat: add secure custom model settings UI` | Manually adapt secure-storage and settings concepts; retain the Microsoft visual system and correct activation atomicity, environment precedence, and connection testing. |
 | `0950c7b` | `feat: package Better Skill Recorder for macOS` | Reject wholesale: it mixes packaging metadata with unrelated branding, installer/source URLs, and release claims. |
 | `87bc2c0` | `fix: restore macOS screen capture packaging` | Independently adapt only any verified privacy-description requirement; do not inherit reference branding or release configuration. |
+| `d200499` | `fix: support strict compatible vision endpoints` | Manually adapt the narrow image-message and synthetic-probe compatibility changes. |
+| `c350d8b` | `feat: add configurable verified model presets` | Adapt only the native credential-access optimization; reject unsubstantiated verified presets and silent vision enablement; defer a generic preset facility. |
 
-No reference commit is merged wholesale. Materially similar code in this fork is a reviewed, modified adaptation. Completed local commits are mapped, and uncommitted or incomplete work remains explicitly pending, in `docs/reference-port-review.md`.
+No reference commit is merged wholesale. Materially similar code in this fork is a reviewed, modified adaptation. Completed local commits and explicit rejections/deferrals are mapped in `docs/reference-port-review.md`.
 
 ## Material modifications
 

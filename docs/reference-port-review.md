@@ -9,14 +9,15 @@ Review date: 2026-08-14
 - Local baseline: `c7f2fe4402527a0eb7f4fc1b653bf438229bac61`
 - Pinned reference commit: `87bc2c086e1d5d6e9894a3a71c72a0c5d081c748`
 - Reference branch: `reference/provider/openai-compatible`
-- Reference branch head at review time: `87bc2c086e1d5d6e9894a3a71c72a0c5d081c748`
-- Pinned commit equals reviewed branch head: **yes**
+- Reference branch head at the initial review: `87bc2c086e1d5d6e9894a3a71c72a0c5d081c748`
+- Reference branch head at the final pre-submission fetch: `c350d8b95229d80eeaaaaa0e366c92dd973caeee`
+- Pinned commit equaled the branch head initially, but the moving head later advanced by two commits.
 - Merge base of the baseline and reference head: `c7f2fe4402527a0eb7f4fc1b653bf438229bac61`
 - Reference repository: `https://github.com/Songhonglei/better-skill-recorder.git`
 - Microsoft upstream: `https://github.com/microsoft/skill-recorder.git`
 - This fork's origin: `https://github.com/KingInYellows/skill-recorder.git`
 
-The reviewed range is linear and contains eight commits. The range changes 57 files with 4,708 insertions and 334 deletions. All eight commits were authored by `songhonglei <songhonglei1985@gmail.com>` and were unsigned at review time.
+The immutable pinned range is linear and contains eight commits. It changes 57 files with 4,708 insertions and 334 deletions. The final moving head contains two additional linear commits; that post-anchor delta changes 9 files with 335 insertions and 12 deletions. All ten commits were authored by `songhonglei <songhonglei1985@gmail.com>` and were unsigned when reviewed.
 
 The following read-only comparisons were used:
 
@@ -25,9 +26,11 @@ git log --reverse c7f2fe4402527a0eb7f4fc1b653bf438229bac61..87bc2c086e1d5d6e9894
 git show --stat --name-status <commit>
 git diff --stat --name-status --numstat c7f2fe4402527a0eb7f4fc1b653bf438229bac61..87bc2c086e1d5d6e9894a3a71c72a0c5d081c748
 git range-diff c7f2fe4402527a0eb7f4fc1b653bf438229bac61..87bc2c086e1d5d6e9894a3a71c72a0c5d081c748 c7f2fe4402527a0eb7f4fc1b653bf438229bac61..reference/provider/openai-compatible
+git log --reverse 87bc2c086e1d5d6e9894a3a71c72a0c5d081c748..c350d8b95229d80eeaaaaa0e366c92dd973caeee
+git diff --stat --name-status 87bc2c086e1d5d6e9894a3a71c72a0c5d081c748..c350d8b95229d80eeaaaaa0e366c92dd973caeee
 ```
 
-The range-diff matched all eight commits one-for-one with `=` results. This proves that the pinned range and the reviewed reference-branch range had identical patches and ordering at review time.
+The initial range-diff matched all eight pinned commits one-for-one with `=` results. The final range-diff retained those eight patches and ordering and showed only `d200499` and `c350d8b` appended. The pinned SHA remains the immutable implementation anchor; the moving-head delta is reviewed separately below rather than silently replacing it.
 
 `LICENSE`, `THIRD-PARTY-NOTICES.md`, and `SECURITY.md` are unchanged across the range. The existing MIT license and Microsoft notices must be retained. Any local implementation derived from this reference must additionally record the exact reference repository and commit provenance, while identifying this project as an unofficial fork with material local modifications.
 
@@ -376,6 +379,46 @@ Reason:
 
 Manually port only the `NSAudioCaptureUsageDescription` entries and corresponding compliance test after the local package identity is settled. Verify actual macOS behavior before making packaging or release-readiness claims.
 
+## Post-anchor moving-head delta
+
+### 9. Strict compatible vision requests
+
+- Reference commit: `d20049903f1b35b5471eb02e8864c67c8213a2cc`
+- Subject: `fix: support strict compatible vision endpoints`
+- Files: OpenAI-compatible runtime/test and connection-probe composition
+- Decision: **ADAPT**
+- Implementation commit: `f7fe063` (`fix: support strict provider probes and credential startup`)
+
+Security and compatibility implications:
+
+- Omitting optional `image_url.detail` narrows the request shape for strict compatible endpoints without weakening image MIME, size, count, aggregate, or vision-opt-in controls.
+- A public synthetic 16x16 PNG replaces the one-pixel probe. It remains bounded and contains no recording data while avoiding endpoints that reject one-pixel images.
+- The reference places part of the probe in `main.ts`; this fork keeps the complete synthetic function/image probe inside its runtime contract and adds negative assertions that optional detail is absent.
+
+Maintenance and license implications:
+
+- No dependency or license file changes are involved. The concept is manually adapted because the local runtime architecture and stronger probe contract differ from the reference.
+
+### 10. Model presets and native credential access
+
+- Reference commit: `c350d8b95229d80eeaaaaa0e366c92dd973caeee`
+- Subject: `feat: add configurable verified model presets`
+- Files: settings schema/store/tests, default preset JSON, main-process composition, provider UI/CSS
+- Credential-access decision: **ADAPT**
+- Credential-access implementation commit: `f7fe063` (`fix: support strict provider probes and credential startup`)
+- Hard-coded preset/default-vision decision: **REJECT**
+- Generic preset facility decision: **DEFER**
+
+Security and product implications:
+
+- The useful narrow behavior lets an endpoint-bound environment key win without decrypting an unused stored key, checks for a secret envelope before probing native credentials, and supplies a non-probing Windows/macOS capability hint while retaining Linux `basic_text` refusal and at-use checks.
+- The default preset list labels four vendor/model combinations `verified` without endpoint-bound test evidence or a date. A preset click also silently enables vision. Both conflict with this fork's evidence and explicit image-transfer requirements.
+- The reference rewrites version-1 configuration without a schema-version change and creates a provider file on a genuine first-run Copilot default. Those behaviors are rejected to preserve strict migration and no-file first-run semantics.
+
+Maintenance and license implications:
+
+- The generic preset UI/schema is unnecessary because exact manual model entry is already supported, and it would add vendor claims and upstream-sync surface. No license files changed in the reference delta.
+
 ## Cross-cutting manual-port map
 
 | Local logical implementation | Reference source | Local requirements before acceptance | Implementation commit |
@@ -389,7 +432,9 @@ Manually port only the `NSAudioCaptureUsageDescription` entries and correspondin
 | Secure provider settings backend | `ea5b23acda734b0dd7df32dff2fd9821f758a316` | Semantic reload validation, bounded secret reads, strict environment handling, authorized IPC sender, transactional activation/rollback | `bbf20f2` |
 | Minimal provider settings UI | Behavioral concepts only from `ea5b23acda734b0dd7df32dff2fd9821f758a316` | Existing visual system, keyboard-correct controls, async error recovery, no stored key in renderer | `bbf20f2` |
 | macOS audio-capture privacy metadata | `87bc2c086e1d5d6e9894a3a71c72a0c5d081c748` | Local product wording, Builder and source-wrapper plist coverage, real macOS/TCC smoke test | `ed783f0` |
-| Reference attribution and locally accurate documentation | `fb9a739a12662c9e723f42713368ebb0036b401d` through `87bc2c086e1d5d6e9894a3a71c72a0c5d081c748` | Microsoft baseline, reference URL and exact SHAs, unofficial-fork statement, material-modification summary, no false release claims | `5630474` |
+| Strict compatible vision probe | `d20049903f1b35b5471eb02e8864c67c8213a2cc` | Omit optional detail, retain bounded image transport, use only a synthetic probe | `f7fe063` |
+| Native credential startup access | selected sub-hunks of `c350d8b95229d80eeaaaaa0e366c92dd973caeee` | Environment precedence without unused decrypt, existence-first access, Linux plaintext refusal, at-use availability checks | `f7fe063` |
+| Reference attribution and locally accurate documentation | `fb9a739a12662c9e723f42713368ebb0036b401d` through `c350d8b95229d80eeaaaaa0e366c92dd973caeee` | Microsoft baseline, pinned and moving reference SHAs, unofficial-fork statement, material-modification summary, no false release claims | `5630474` plus the final delta-review documentation commit |
 
 ## Explicit exclusions
 
@@ -402,6 +447,7 @@ The local port must not include:
 - The large settings-page visual redesign from `ea5b23acda734b0dd7df32dff2fd9821f758a316`.
 - Generic privacy wording that hides the actual provider class, sanitized endpoint destination, selected model, or image capability.
 - Any provider implementation that permits model output to expand human-approved tools.
+- Hard-coded or self-declared “verified” model presets, silent vision enablement, and versionless first-run configuration rewrites from `c350d8b95229d80eeaaaaa0e366c92dd973caeee`.
 
 ## Implementation mapping rule
 
