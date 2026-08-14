@@ -263,3 +263,8 @@ try {
 }
 
 Write-Host "Windows installer filesystem tests passed."
+
+# The credential canary deliberately executes a native helper that exits 7.
+# Reset PowerShell's process-wide native status after every assertion passes so
+# a caller (including GitHub Actions) does not misclassify this script as failed.
+$global:LASTEXITCODE = 0
