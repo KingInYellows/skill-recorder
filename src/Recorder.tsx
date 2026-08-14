@@ -73,9 +73,9 @@ export function Recorder() {
   const hudRef = useRef<HTMLDivElement>(null);
 
   const refreshCount = useCallback(async () => {
-    const list = await window.skillRecorder.listSessions();
-    setSessionCount(list.length);
-    setPendingCount(list.filter((s) => !s.analysis).length);
+    const counts = await window.skillRecorder.sessionCounts();
+    setSessionCount(counts.total);
+    setPendingCount(counts.pending);
   }, []);
 
   const applyRecorderStatus = useCallback((next: RecorderStatus) => {

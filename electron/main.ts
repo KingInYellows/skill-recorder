@@ -1,4 +1,15 @@
-import { app, BrowserWindow, globalShortcut, ipcMain, Menu, screen } from "electron";
+import path from "node:path";
+
+import {
+  app,
+  BrowserWindow,
+  globalShortcut,
+  ipcMain,
+  Menu,
+  safeStorage,
+  screen,
+  shell,
+} from "electron";
 
 import { FULL_CAPTURE } from "../common/config";
 import { IPC, type RecorderStatus, type StartResult } from "../common/ipc";
@@ -20,6 +31,19 @@ import { dockIcon } from "./icons";
 import { AudioRecorder } from "./audio/recorder";
 import { VideoRecorder } from "./video/recorder";
 import { ScreenSourceService } from "./video/sources";
+import { createAgentRuntime, createUnavailableAgentRuntime } from "./provider-runtime";
+import { ProviderController } from "./provider-controller";
+import {
+  isAuthorizedProviderSettingsSender,
+  PROVIDER_SETTINGS_ACCESS_DENIED,
+  sendProviderSettingsChanged,
+} from "./provider-settings-ipc";
+import { AgentSettingsStore, safeStorageIsUsable } from "./provider-settings-store";
+import { SessionOperationGate } from "./session-operation-gate";
+import {
+  authorizeLibraryIpcHandler,
+  sendLibraryMessage,
+} from "./library-ipc";
 import {
   clampRecordingControlsWindow,
   createLibraryWindow,
@@ -71,8 +95,8 @@ const recorder = new RecorderController({
     await processSession(dir);
     try {
       await narration.transcribeIfCached(dir);
-    } catch (err) {
-      log.warn("Cached narration processing failed:", err);
+    } catch {
+      log.warn("cached narration processing failed; diagnostic details were withheld");
     }
   },
 });
@@ -104,11 +128,10 @@ function broadcast(channel: string, payload: unknown): void {
   }
 }
 
-const describer = new Describer((progress) => broadcast(IPC.analyzeProgress, progress));
-const builder = new SkillBuilder((progress) => broadcast(IPC.skillProgress, progress));
-const automationBuilder = new AutomationBuilder((progress) =>
-  broadcast(IPC.automationProgress, progress),
-);
+let describer: Describer;
+let builder: SkillBuilder;
+let automationBuilder: AutomationBuilder;
+let providerController: ProviderController;
 
 /** Open, focus, and re-dock the Sessions library window (creating it lazily). */
 function openLibrary(): void {
@@ -231,22 +254,57 @@ app.whenReady().then(async () => {
   if (process.platform === "win32") Menu.setApplicationMenu(null);
   if (dock && app.dock) app.dock.setIcon(dock);
 
+  const userData = app.getPath("userData");
+  const configuredPath = process.env.SKILL_RECORDER_CONFIG_FILE?.trim();
+  const settingsStore = new AgentSettingsStore({
+    configPath: configuredPath
+      ? path.resolve(configuredPath)
+      : path.join(userData, "agent-provider.json"),
+    secretPath: path.join(userData, "agent-provider.secrets.json"),
+    codec: {
+      available: () => safeStorageIsUsable(safeStorage),
+      encrypt: (value) => safeStorage.encryptString(value),
+      decrypt: (value) => safeStorage.decryptString(value),
+    },
+    requireConfigFile: Boolean(configuredPath),
+  });
+  let runtime;
+  try {
+    runtime = createAgentRuntime(settingsStore.runtimeConfiguration());
+  } catch {
+    const blocked = settingsStore.snapshot();
+    runtime = createUnavailableAgentRuntime(blocked.provider);
+    log.warn("provider configuration is invalid; provider requests are blocked until repaired");
+  }
+  describer = new Describer(
+    (progress) => sendLibraryMessage(libraryWindow, IPC.analyzeProgress, progress),
+    runtime,
+  );
+  builder = new SkillBuilder(
+    (progress) => sendLibraryMessage(libraryWindow, IPC.skillProgress, progress),
+    runtime,
+  );
+  automationBuilder = new AutomationBuilder(
+    (progress) => sendLibraryMessage(libraryWindow, IPC.automationProgress, progress),
+    runtime,
+  );
+  const sessionOperations = new SessionOperationGate();
+  providerController = new ProviderController(settingsStore, [
+    describer,
+    builder,
+    automationBuilder,
+  ], undefined, () => sessionOperations.hasActivity());
+
   narration.initialize();
   try {
     await microphones.initialize();
-  } catch (error) {
-    log.warn(
-      "Microphone service initialization failed:",
-      error instanceof Error ? error.message : error,
-    );
+  } catch {
+    log.warn("microphone service initialization failed; diagnostic details were withheld");
   }
   try {
     await screens.initialize();
-  } catch (error) {
-    log.warn(
-      "Screen source initialization failed:",
-      error instanceof Error ? error.message : error,
-    );
+  } catch {
+    log.warn("screen source initialization failed; diagnostic details were withheld");
   }
   registerIpc(
     recorder,
@@ -258,6 +316,10 @@ app.whenReady().then(async () => {
     screens,
     sensitiveModels,
     () => recordingStartPending,
+    () => providerController.isSwitching(),
+    sessionOperations,
+    () => recorderWindow,
+    () => libraryWindow,
   );
   sensitiveModels.initialize();
   ipcMain.handle(IPC.start, () => requestStartRecording());
@@ -266,9 +328,12 @@ app.whenReady().then(async () => {
   log.info("Capture: recording all sources");
 
   ipcMain.handle(IPC.openLibrary, () => openLibrary());
-  ipcMain.handle(IPC.closeLibrary, () => {
-    if (libraryWindow && !libraryWindow.isDestroyed()) libraryWindow.close();
-  });
+  ipcMain.handle(
+    IPC.closeLibrary,
+    authorizeLibraryIpcHandler(() => libraryWindow, () => {
+      if (libraryWindow && !libraryWindow.isDestroyed()) libraryWindow.close();
+    }),
+  );
   ipcMain.handle(IPC.recordingControlsExpanded, (event, expanded: boolean) => {
     const win = recordingControlsWindow;
     if (
@@ -296,6 +361,61 @@ app.whenReady().then(async () => {
     fitRecorderHeight(win, height);
   });
 
+  ipcMain.handle(IPC.agentSettings, (event) => {
+    if (!isAuthorizedProviderSettingsSender(libraryWindow, event.sender)) {
+      throw new Error(PROVIDER_SETTINGS_ACCESS_DENIED);
+    }
+    return providerController.snapshot();
+  });
+  ipcMain.handle(IPC.agentSettingsSave, async (event, input) => {
+    if (!isAuthorizedProviderSettingsSender(libraryWindow, event.sender)) {
+      return { ok: false, error: PROVIDER_SETTINGS_ACCESS_DENIED };
+    }
+    try {
+      const settings = await providerController.save(input);
+      sendProviderSettingsChanged(libraryWindow, IPC.agentSettingsChanged, settings);
+      return { ok: true, settings };
+    } catch {
+      return { ok: false, error: "Provider settings could not be activated." };
+    }
+  });
+  ipcMain.handle(IPC.agentSettingsTest, (event, input) => {
+    if (!isAuthorizedProviderSettingsSender(libraryWindow, event.sender)) {
+      return { ok: false, message: PROVIDER_SETTINGS_ACCESS_DENIED, latencyMs: 0 };
+    }
+    return providerController.test(input);
+  });
+  ipcMain.handle(IPC.agentSettingsReload, async (event) => {
+    if (!isAuthorizedProviderSettingsSender(libraryWindow, event.sender)) {
+      return { ok: false, error: PROVIDER_SETTINGS_ACCESS_DENIED };
+    }
+    try {
+      const settings = await providerController.reload();
+      sendProviderSettingsChanged(libraryWindow, IPC.agentSettingsChanged, settings);
+      return { ok: true, settings };
+    } catch {
+      return {
+        ok: false,
+        settings: providerController.snapshot(),
+        error: "Provider settings could not be reloaded.",
+      };
+    }
+  });
+  ipcMain.handle(IPC.agentSettingsReveal, async (event) => {
+    if (!isAuthorizedProviderSettingsSender(libraryWindow, event.sender)) {
+      return { ok: false, error: PROVIDER_SETTINGS_ACCESS_DENIED };
+    }
+    try {
+      const result = await shell.openPath(
+        path.dirname(providerController.snapshot().configPath),
+      );
+      if (result) throw new Error("Could not open the provider configuration folder.");
+      return { ok: true };
+    } catch {
+      return { ok: false, error: "The provider configuration folder could not be opened." };
+    }
+  });
+
   recorder.onStatusChanged((status) => {
     broadcast(IPC.statusChanged, status);
     syncRecordingWindows(status);
@@ -317,8 +437,8 @@ app.whenReady().then(async () => {
       showRecorderWindow,
       showRecordingControls,
     );
-  } catch (err) {
-    log.warn("Tray unavailable:", err);
+  } catch {
+    log.warn("the system tray is unavailable");
   }
 
   const toggle = () => {
@@ -354,8 +474,8 @@ app.on("before-quit", (event) => {
     await recorder.stop();
     await recorder.whenProcessed();
   })()
-    .catch((error) => {
-      log.warn("graceful shutdown failed:", error);
+    .catch(() => {
+      log.warn("graceful shutdown failed; diagnostic details were withheld");
     })
     .finally(() => {
       quitReady = true;

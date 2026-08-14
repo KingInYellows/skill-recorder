@@ -1,19 +1,23 @@
 import { z } from "zod";
 
 import { SkillArchitecture } from "./architecture-registry";
-import { migrateLegacyInputsToValues, renderValues, ValueSchema } from "./values";
+import {
+  migrateLegacyInputsToValues,
+  renderValues,
+  unresolvedTokens,
+  ValueSchema,
+} from "./values";
 
 export * from "./architecture-registry";
 
 /**
- * The Skill Builder's contract. From an *approved* {@link Analysis} the multi-turn
- * Copilot agent first proposes a **plan** ({@link SkillPlan}) — how it will
+ * The Skill Builder's contract. From an *approved* {@link Analysis} the configured
+ * provider session first proposes a **plan** ({@link SkillPlan}) — how it will
  * generalize the recorded task, what fixed values it needs, and which of the target
  * architecture's native tools it will use — which the user refines in natural
- * language. On confirmation the agent submits the final **built skill**
- * ({@link BuiltSkill}), which is rendered to a `SKILL.md` and exported into the
- * target agent (Scout first). Kept separate from `analysis.ts` (the builder's
- * *input*); this is the builder's *output*.
+ * language. After review, the engine deterministically renders that exact plan as
+ * a {@link BuiltSkill} and `SKILL.md` with no post-review provider call. Kept
+ * separate from `analysis.ts` (the builder's input); this is the builder's output.
  */
 
 /**
@@ -31,14 +35,76 @@ export const PlanStepSchema = z.preprocess(
   z.object({
     kind: PlanStepKind,
     /** Short title/label for the step, e.g. "List open PRs". */
-    title: z.string().default(""),
+    title: z.string().max(512).default(""),
     /** Imperative, generalized description of the step. */
-    text: z.string(),
+    text: z.string().max(16_384).refine((text) => text.trim().length > 0, {
+      message: "Step instructions must not be empty.",
+    }),
     /** The native tool/skill this step uses, if any (e.g. "workiq_search_chats"). */
-    tool: z.string().default(""),
+    tool: z.string().max(256).default(""),
   }),
 );
 export type PlanStep = z.infer<typeof PlanStepSchema>;
+
+/**
+ * Capability tokens accepted in SKILL.md `allowed-tools` frontmatter.
+ *
+ * Keep this deliberately narrower than arbitrary YAML. A token is either a
+ * provider-independent tool name (`Read`, `mcp__server__tool`) or a named tool
+ * with one shell-style scope (`Bash(git *)`). Newlines, YAML directives/tags,
+ * quotes, collection delimiters, and nested parentheses are rejected before
+ * model output can reach disk.
+ */
+export const ALLOWED_TOOL_PATTERN =
+  /^[A-Za-z][A-Za-z0-9_.:-]*(?:\([A-Za-z0-9_./:*?=,+@% -]+\))?$/u;
+
+export const AllowedToolSchema = z
+  .string()
+  .trim()
+  .min(1, "Tool identifiers must not be empty.")
+  .max(256, "Tool identifiers must be at most 256 characters.")
+  .regex(ALLOWED_TOOL_PATTERN, "Tool identifier contains unsupported characters.");
+
+export const AllowedToolsSchema = z
+  .array(AllowedToolSchema)
+  .max(128, "A skill may declare at most 128 allowed tools.")
+  .transform((tools) => [...new Set(tools)]);
+
+/** Validate, trim, and deterministically deduplicate capability tokens. */
+export function normalizeAllowedTools(tools: readonly string[]): string[] {
+  return AllowedToolsSchema.parse([...tools]);
+}
+
+export class UnauthorizedAllowedToolsError extends Error {
+  readonly unauthorized: readonly string[];
+
+  constructor(unauthorized: readonly string[]) {
+    // Provider-controlled capability strings remain available to trusted callers for
+    // deterministic comparison, but never belong in renderer errors or logs.
+    super("The generated skill requested tools that were not approved.");
+    this.name = "UnauthorizedAllowedToolsError";
+    this.unauthorized = [...unauthorized];
+  }
+}
+
+/**
+ * Enforce the human-review boundary for a final model submission.
+ *
+ * A model may tighten the reviewed capability set, including returning an
+ * empty set, but it may never add a capability. This function intentionally
+ * rejects expansion instead of silently intersecting it so the UI can surface
+ * the attempted change and the model can submit a corrected result.
+ */
+export function enforceApprovedAllowedTools(
+  requested: readonly string[],
+  approved: readonly string[],
+): string[] {
+  const normalizedRequested = normalizeAllowedTools(requested);
+  const approvedSet = new Set(normalizeAllowedTools(approved));
+  const unauthorized = normalizedRequested.filter((tool) => !approvedSet.has(tool));
+  if (unauthorized.length) throw new UnauthorizedAllowedToolsError(unauthorized);
+  return normalizedRequested;
+}
 
 /**
  * The agent's proposed plan, shown to the user before any skill is written.
@@ -50,53 +116,112 @@ export const SkillPlanSchema = z.preprocess(
   /** Target architecture this plan is written for. */
   architecture: SkillArchitecture,
   /** kebab-case skill id, e.g. "submit-expense-records". */
-  name: z.string().transform(slugifySkillName),
+  name: z.string().max(256).transform(slugifySkillName),
   /** Human-friendly title, e.g. "Submit expense records". */
-  title: z.string(),
+  title: z.string().max(512),
   /** Trigger-oriented description (becomes the SKILL.md `description`). */
-  description: z.string(),
+  description: z.string().max(4_096),
   /** Plain-language summary of what the skill does. */
-  summary: z.string().default(""),
+  summary: z.string().max(8_192).default(""),
   /** How the recorded specifics are generalized (the loop/collection insight). */
-  generalization: z.string().default(""),
+  generalization: z.string().max(8_192).default(""),
   /** Named fixed literals (URLs / paths / constants) the steps reference by `{{id}}`. */
-  values: z.array(ValueSchema).default([]),
+  values: z.array(ValueSchema).max(64).default([]),
   /** The generalized procedure as ordered, typed steps (calculations + actions). */
-  steps: z.array(PlanStepSchema).default([]),
+  steps: z.array(PlanStepSchema).max(256).default([]),
   /** Proposed `allowed-tools` frontmatter patterns, e.g. "Bash(git *)". */
-  allowedTools: z.array(z.string()).default([]),
+  allowedTools: AllowedToolsSchema.default([]),
   }),
 );
 export type SkillPlan = z.infer<typeof SkillPlanSchema>;
 
 /**
- * The payload the agent submits via `submit_skill` once the plan is approved.
- * The engine renders this into `SKILL.md` and wraps it into a {@link BuiltSkill}.
+ * The engine-owned payload rendered into `SKILL.md` once the plan is approved.
+ * It is derived deterministically from the reviewed plan; providers never submit it.
  */
 export const SkillSubmissionSchema = z.object({
   /** kebab-case skill id. */
-  name: z.string().transform(slugifySkillName),
+  name: z.string().max(256).transform(slugifySkillName),
   /** SKILL.md `description` (trigger keywords). */
-  description: z.string(),
+  description: z.string().max(4_096),
   /** `allowed-tools` frontmatter patterns. */
-  allowedTools: z.array(z.string()).default([]),
+  allowedTools: AllowedToolsSchema.default([]),
   /** The markdown instructions body (everything after the frontmatter). */
-  body: z.string(),
+  body: z.string().max(1024 * 1024),
 });
 export type SkillSubmission = z.infer<typeof SkillSubmissionSchema>;
+
+/**
+ * Render the reviewed plan into a stable instructions body. Every ordered step,
+ * declared value, and per-step tool is copied from the plan; there is no model-authored
+ * post-review prose. Unknown value tokens and ambiguous duplicate ids fail closed.
+ */
+export function renderSkillBodyFromPlan(planInput: SkillPlan): string {
+  const plan = SkillPlanSchema.parse(planInput);
+  if (plan.steps.length === 0) {
+    throw new Error("Add at least one reviewed step before creating the skill.");
+  }
+
+  const valueIds = plan.values.map((value) => value.id);
+  if (new Set(valueIds).size !== valueIds.length) {
+    throw new Error("Reviewed value identifiers must be unique.");
+  }
+  const tokenBearingText = [
+    plan.title,
+    plan.description,
+    plan.summary,
+    plan.generalization,
+    ...plan.values.map((value) => value.name),
+    ...plan.steps.flatMap((step) => [step.title, step.text, step.tool]),
+  ].join("\n");
+  if (unresolvedTokens(tokenBearingText, plan.values).length > 0) {
+    throw new Error("The reviewed plan references a value token that is not declared.");
+  }
+
+  const lines: string[] = [`# ${plan.title}`];
+  if (plan.summary.trim()) lines.push("", plan.summary);
+  if (plan.generalization.trim()) {
+    lines.push("", "## Generalization", "", plan.generalization);
+  }
+  if (plan.values.length > 0) {
+    lines.push("", "## Approved fixed values", "");
+    plan.values.forEach((value, index) => {
+      const label = value.name.trim() || `Value ${index + 1}`;
+      lines.push(`- ${label}: {{${value.id}}}`);
+    });
+  }
+  lines.push("", "## Procedure", "");
+  plan.steps.forEach((step, index) => {
+    const title = step.title.trim() || `Step ${index + 1}`;
+    lines.push(`${index + 1}. **${title}** (${step.kind})`, `   ${step.text}`);
+    if (step.tool.trim()) lines.push(`   - Tool: ${step.tool}`);
+  });
+  return `${lines.join("\n").trim()}\n`;
+}
+
+/** Convert a human-reviewed plan into the only final Skill payload permitted. */
+export function planToSkillSubmission(planInput: SkillPlan): SkillSubmission {
+  const plan = SkillPlanSchema.parse(planInput);
+  return SkillSubmissionSchema.parse({
+    name: plan.name,
+    description: plan.description,
+    allowedTools: normalizeAllowedTools(plan.allowedTools),
+    body: renderSkillBodyFromPlan(plan),
+  });
+}
 
 /** The full, persisted result of a build for a session. */
 export const BuiltSkillSchema = z.object({
   version: z.literal(1),
-  sessionId: z.string(),
+  sessionId: z.string().max(128),
   architecture: SkillArchitecture,
-  name: z.string(),
-  description: z.string(),
-  allowedTools: z.array(z.string()).default([]),
+  name: z.string().max(60),
+  description: z.string().max(4_096),
+  allowedTools: AllowedToolsSchema.default([]),
   /** The markdown instructions body. */
-  body: z.string(),
+  body: z.string().max(1024 * 1024),
   /** Fixed values substituted into the body at render time (the pill literals). */
-  values: z.array(ValueSchema).default([]),
+  values: z.array(ValueSchema).max(64).default([]),
   /** The plan the skill was built from (for the UI / re-export). */
   plan: SkillPlanSchema.nullable().default(null),
   createdAt: z.number(),
@@ -148,11 +273,13 @@ export function toBuiltSkill(
 export function renderSkillMarkdown(skill: BuiltSkill): string {
   const lines: string[] = ["---", `name: ${slugifySkillName(skill.name)}`];
   // JSON.stringify yields a valid YAML double-quoted scalar for normal text.
-  lines.push(`description: ${JSON.stringify(skill.description.trim())}`);
-  const tools = skill.allowedTools.map((t) => t.trim()).filter(Boolean);
+  lines.push(`description: ${JSON.stringify(renderValues(skill.description, skill.values).trim())}`);
+  const tools = normalizeAllowedTools(skill.allowedTools);
   if (tools.length) {
     lines.push("allowed-tools:");
-    for (const t of tools) lines.push(`  - ${t}`);
+    // JSON strings are valid YAML double-quoted scalars and prevent a valid
+    // capability token from changing the frontmatter structure.
+    for (const t of tools) lines.push(`  - ${JSON.stringify(t)}`);
   }
   lines.push("---", "");
   lines.push(renderValues(skill.body, skill.values).trim(), "");

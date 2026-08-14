@@ -101,7 +101,7 @@ something a human would have to provide.
   counts) behind those steps. Use it to ground the native-tool mapping and the schedule
   in real evidence.
 - **propose_automation_plan({ name, title, description, summary, generalization, trigger,
-  values, steps, model, skillNames })** — your reviewable plan; each value is \`{ id, name,
+  values, steps, skillNames })** — your reviewable plan; each value is \`{ id, name,
   value }\` referenced from step prompts as \`{{id}}\`. Call once per turn, then stop. The
   reviewed plan is the whole automation — the app builds and exports it deterministically,
   so there is no submit tool.

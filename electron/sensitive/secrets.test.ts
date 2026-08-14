@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { scanSecrets } from "./secrets";
+import { scanSecrets, type SecretScanOptions } from "./secrets";
 
 // Fake, non-real credentials shaped to trip the bundled secretlint preset rules.
 const GH_TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"; // exactly 36 body chars
@@ -34,4 +34,59 @@ test("does not flag ordinary prose (no false positives)", async () => {
 
 test("is non-throwing and returns [] for empty input", async () => {
   assert.deepEqual(await scanSecrets(""), []);
+});
+
+test("strict scans propagate detector failures without logging raw errors", async () => {
+  const failureCanary = "RAW_DETECTOR_FAILURE_MUST_NOT_ESCAPE";
+  const warnings: unknown[][] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => warnings.push(args);
+
+  const failingLoaders: NonNullable<SecretScanOptions["loadEngine"]>[] = [
+    async () => {
+      throw new Error(failureCanary);
+    },
+    async () => ({
+      config: {} as never,
+      lintSource: async () => {
+        throw new Error(failureCanary);
+      },
+    }),
+  ];
+
+  try {
+    for (const loadEngine of failingLoaders) {
+      await assert.rejects(
+        scanSecrets(`synthetic ${GH_TOKEN}`, { strict: true, loadEngine }),
+        (error: unknown) => {
+          assert.ok(error instanceof Error);
+          assert.match(error.message, /credential detector/);
+          assert.equal(error.message.includes(failureCanary), false);
+          assert.equal(error.message.includes(GH_TOKEN), false);
+          return true;
+        },
+      );
+    }
+  } finally {
+    console.warn = originalWarn;
+  }
+
+  const serializedWarnings = JSON.stringify(warnings);
+  assert.equal(serializedWarnings.includes(failureCanary), false);
+  assert.equal(serializedWarnings.includes(GH_TOKEN), false);
+});
+
+test("best-effort scans still return no matches when the detector fails", async () => {
+  const originalWarn = console.warn;
+  console.warn = () => undefined;
+  try {
+    const matches = await scanSecrets(`synthetic ${GH_TOKEN}`, {
+      loadEngine: async () => {
+        throw new Error("best-effort detector failure");
+      },
+    });
+    assert.deepEqual(matches, []);
+  } finally {
+    console.warn = originalWarn;
+  }
 });

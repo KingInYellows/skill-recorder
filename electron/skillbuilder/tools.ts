@@ -1,12 +1,9 @@
-import type { Tool } from "@github/copilot-sdk";
-
 import {
   SkillPlanSchema,
-  SkillSubmissionSchema,
   type SkillArchitecture,
   type SkillPlan,
-  type SkillSubmission,
 } from "../../common/skill";
+import type { AgentTool } from "../agent-runtime/types";
 
 /** Everything the builder's skill-specific tools are bound to for one session. */
 export interface SkillToolContext {
@@ -15,22 +12,20 @@ export interface SkillToolContext {
   onProgress?: (message: string) => void;
   /** Called when the agent proposes a (validated) plan for review. */
   onPlan: (plan: SkillPlan) => void;
-  /** Called when the agent submits the final (validated) skill. */
-  onSubmit: (submission: SkillSubmission) => void;
 }
 
 /**
  * Build the skill-specific tools exposed to one Skill Builder session. The agent
  * reads the recording via the shared read-tools (get_analysis / get_timeline), then
- * proposes a reviewable plan (propose_plan) and — once the user approves — submits
- * the final skill (submit_skill). Both submissions are zod-validated; the
- * architecture is injected server-side so the agent can't set it.
+ * proposes a reviewable plan (`propose_plan`). The architecture is injected
+ * server-side so the provider cannot set it. Final export is deliberately not a
+ * provider tool: it is rendered locally and deterministically from the reviewed plan.
  */
-export function createSkillBuilderTools(ctx: SkillToolContext): Tool[] {
-  const { architecture, onPlan, onSubmit } = ctx;
+export function createSkillBuilderTools(ctx: SkillToolContext): AgentTool[] {
+  const { architecture, onPlan } = ctx;
   const progress = (m: string) => ctx.onProgress?.(m);
 
-  const proposePlan: Tool = {
+  const proposePlan: AgentTool = {
     name: "propose_plan",
     description:
       "Propose your reviewable plan for the skill: how you'll generalize the task, the fixed values it hard-codes (each a small id + human name + the literal, referenced from the steps by a {{id}} token), the ordered steps (each with a short title, a description, and the native tool it uses), and the allowed-tools. Call this once per turn, then STOP so the user can review or refine it. Do NOT write the skill body yet.",
@@ -113,14 +108,14 @@ export function createSkillBuilderTools(ctx: SkillToolContext): Tool[] {
       required: ["name", "title", "description"],
       additionalProperties: false,
     },
+    completesRun: true,
     handler: (raw) => {
       const merged = { ...(raw as Record<string, unknown>), architecture };
       const parsed = SkillPlanSchema.safeParse(merged);
       if (!parsed.success) {
         return {
           textResultForLlm:
-            "propose_plan rejected — the payload did not match the schema. Fix these and call again:\n" +
-            parsed.error.issues.map((i) => `- ${i.path.join(".") || "(root)"}: ${i.message}`).join("\n"),
+            "propose_plan rejected — the payload did not match the required schema.",
           resultType: "failure",
         };
       }
@@ -130,44 +125,5 @@ export function createSkillBuilderTools(ctx: SkillToolContext): Tool[] {
     },
   };
 
-  const submitSkill: Tool = {
-    name: "submit_skill",
-    description:
-      "Submit the final skill AFTER the user approves the plan: the SKILL.md name, description, allowed-tools, and the markdown instructions body. The body must be a generalized, native-tool-first procedure written imperatively to the agent.",
-    parameters: {
-      type: "object",
-      properties: {
-        name: { type: "string", description: "kebab-case skill id (matches the approved plan)." },
-        description: { type: "string", description: "SKILL.md description (trigger keywords)." },
-        allowedTools: {
-          type: "array",
-          items: { type: "string" },
-          description: "allowed-tools frontmatter patterns.",
-        },
-        body: {
-          type: "string",
-          description:
-            "The SKILL.md instructions body (markdown, everything after the frontmatter): when to use it, the generalized ordered procedure, and which native tools/skills to use. Reference each fixed value by its {{id}} token exactly (e.g. {{backlog_url}}) — never write the literal value yourself; it is substituted in when the skill is written.",
-        },
-      },
-      required: ["name", "description", "body"],
-      additionalProperties: false,
-    },
-    handler: (raw) => {
-      const parsed = SkillSubmissionSchema.safeParse(raw);
-      if (!parsed.success) {
-        return {
-          textResultForLlm:
-            "submit_skill rejected — the payload did not match the schema. Fix these and call again:\n" +
-            parsed.error.issues.map((i) => `- ${i.path.join(".") || "(root)"}: ${i.message}`).join("\n"),
-          resultType: "failure",
-        };
-      }
-      progress("Received the finished skill.");
-      onSubmit(parsed.data);
-      return "Skill recorded. You may stop now.";
-    },
-  };
-
-  return [proposePlan, submitSkill];
+  return [proposePlan];
 }

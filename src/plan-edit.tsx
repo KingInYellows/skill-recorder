@@ -638,13 +638,31 @@ export function SkillStepTiles({
             placeholder="What happens in this step?"
             ariaLabel="Step description"
           />
-          {s.tool?.trim() && (
-            <div className="tile-foot">
-              <span className="step-tool" title="Native tool this step uses">
-                {s.tool}
-              </span>
+          <div className="tile-foot">
+            <label className="step-kind-edit">
+              <span>Type</span>
+              <select
+                aria-label={`Step ${i + 1} type`}
+                value={s.kind}
+                onChange={(event) => patch(i, {
+                  kind: event.currentTarget.value as PlanStep["kind"],
+                })}
+              >
+                <option value="calculation">Calculation</option>
+                <option value="action">Action</option>
+              </select>
+            </label>
+            <div className="step-tool-edit">
+              <span>Tool</span>
+              <EditableText
+                className="step-tool"
+                value={s.tool}
+                placeholder="No native tool"
+                ariaLabel={`Step ${i + 1} tool`}
+                onChange={(value) => patch(i, { tool: value })}
+              />
             </div>
-          )}
+          </div>
         </div>
       ))}
       <AddTile

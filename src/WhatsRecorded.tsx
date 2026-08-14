@@ -153,13 +153,14 @@ export function WhatsRecorded({
             <li>Nothing leaves your computer while you record.</li>
             <li>
               When you choose Analyze, the event timeline (window and document titles, URLs, and
-              clipboard previews), plus screen images and narration text if recorded, are sent to
-              GitHub&apos;s cloud service and processed by GitHub Copilot.
+              clipboard previews) and narration text if recorded are sent to the active analysis
+              provider. The exact provider, model, endpoint origin, and visual-frame status are
+              shown in Sessions before you choose Analyze.
             </li>
             <li>
-              By default, before anything is sent, this computer hides sensitive details like
-              passwords, keys, emails, and card or ID numbers from that text and from your screen
-              images. You can turn this off below.
+              Before anything is sent, this computer scans and masks detected sensitive text.
+              Screen images are sent only when visual analysis and Advanced protection are both
+              enabled and local image redaction succeeds.
             </li>
           </ul>
         </section>
@@ -169,9 +170,9 @@ export function WhatsRecorded({
             <div className="sheet-advp-copy">
               <h3>Advanced protection</h3>
               <p className="sheet-note">
-                On by default. Before your recording is analyzed, it checks the text and your screen
-                images on this computer and hides sensitive details. Turn it off to send everything
-                as recorded.
+                On by default. It checks screen images on this computer and hides detected sensitive
+                details. Turn it off to withhold screen images from analysis; mandatory text masking
+                remains enabled.
               </p>
             </div>
             <button
@@ -193,13 +194,12 @@ export function WhatsRecorded({
             <>
               <ul>
                 <li>
-                  It hides sensitive details like passwords, keys, emails, and card or ID numbers,
-                  both in the text that is sent (including narration) and in your screen images.
+                  It hides detected sensitive details in screen images before any pixels reach the
+                  configured provider. Mandatory text masking also covers event and narration text.
                 </li>
                 <li>
-                  Turning it off sends your recording as recorded. That can make the analysis more
-                  accurate, but nothing is hidden, so only do it when the recording has nothing
-                  sensitive.
+                  Turning it off withholds screen images. Analysis continues from the masked event
+                  timeline and narration text.
                 </li>
                 <li>It all runs on this computer.</li>
               </ul>

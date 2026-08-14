@@ -3,6 +3,7 @@ import {
   dialog,
   ipcMain,
   shell,
+  type IpcMainInvokeEvent,
   type OpenDialogOptions,
   type SaveDialogOptions,
 } from "electron";
@@ -19,18 +20,30 @@ import type {
   DebugBundleResult,
   DeleteSessionResult,
   MicrophoneSettingsResult,
+  NarrationActionResult,
   ScreenSettingsResult,
+  SessionCounts,
   SkillBuildInput,
   SkillCreateResult,
   SkillPlacement,
   SkillPlanResult,
 } from "../common/ipc";
-import { IPC } from "../common/ipc";
+import {
+  AnalysisFeedbackInputSchema,
+  AutomationBuildInputSchema,
+  IPC,
+  SkillBuildInputSchema,
+} from "../common/ipc";
 import type { AutomationPlan } from "../common/automation";
 import type { NarrationLanguage } from "../common/narration";
 import type { SensitiveReport } from "../common/sensitive";
 import type { SkillPlan } from "../common/skill";
-import { AutomationBuilder, loadPersistedAutomation } from "./automationbuilder/builder";
+import {
+  assertPersistedAutomationRevealTarget,
+  AutomationBuilder,
+  loadPersistedAutomation,
+} from "./automationbuilder/builder";
+import { revealOwnedArtifact } from "./artifact-reveal";
 import { openCopilotSignIn } from "./copilot-signin";
 import { buildDebugInfo, writeDebugBundle } from "./debug-bundle";
 import { Describer, loadPersistedAnalysis } from "./describer/describer";
@@ -43,16 +56,41 @@ import type { RecorderController } from "./recorder/controller";
 import type { ScreenSourceService } from "./video/sources";
 import { isValidSessionId } from "./recorder/session-store";
 import {
-  INACTIVE_FRAME_REDACTOR,
-  OcrFrameRedactor,
-  WITHHOLD_FRAME_REDACTOR,
-} from "./sensitive/frame-redact";
+  authorizeExactWindowIpcHandler,
+  authorizeLibraryIpcHandler,
+  type LibraryWindowPort,
+} from "./library-ipc";
+import { OcrFrameRedactor, WITHHOLD_FRAME_REDACTOR } from "./sensitive/frame-redact";
 import type { SensitiveModelManager } from "./sensitive/model-manager";
-import { buildRedactor, loadSensitiveReport, saveSensitiveReport, scanSession } from "./sensitive/scanner";
+import { buildMandatoryProviderTextRedaction } from "./sensitive/provider-text-redaction";
+import { loadSensitiveReport, saveSensitiveReport } from "./sensitive/scanner";
 import { deleteSession, listSessions } from "./sessions";
-import { loadPersistedSkill, SkillBuilder, type SkillTarget } from "./skillbuilder/builder";
+import type { SessionOperationGate } from "./session-operation-gate";
+import {
+  deriveSessionCounts,
+  SESSION_COUNTS_ACCESS_DENIED,
+} from "./session-counts";
+import {
+  assertPersistedSkillRevealTarget,
+  loadPersistedSkill,
+  SkillBuilder,
+  type SkillTarget,
+} from "./skillbuilder/builder";
 
 const log = createLogger("IPC");
+
+const SAFE_PROVIDER_BLOCK_MESSAGES = new Set([
+  "The on-device sensitive-data check failed, so nothing was sent for analysis.",
+  "The on-device sensitive-data check failed, so nothing was sent to the provider.",
+]);
+
+/** Preserve only repository-authored privacy-block messages; all other thrown
+ * values collapse at the renderer/log boundary so paths and captured content
+ * cannot escape through an OS, parser, detector, or archiver error. */
+function rendererSafeWorkflowError(error: unknown, fallback: string): string {
+  const message = error instanceof Error ? error.message : "";
+  return SAFE_PROVIDER_BLOCK_MESSAGES.has(message) ? message : fallback;
+}
 
 /** Wire the renderer-facing invoke channels to the recorder, describer, builders + doctor. */
 export function registerIpc(
@@ -65,7 +103,29 @@ export function registerIpc(
   screens: ScreenSourceService,
   sensitiveModels: SensitiveModelManager,
   isRecordingStartPending: () => boolean,
+  isProviderSwitching: () => boolean,
+  sessionOperations: SessionOperationGate,
+  getRecorderWindow: () => LibraryWindowPort | null,
+  getLibraryWindow: () => LibraryWindowPort | null,
 ): void {
+  const deletionInProgress = { ok: false, error: "This recording is being deleted." } as const;
+  const sessionBusy = {
+    ok: false,
+    error: "Another operation is already using this recording. Wait for it to finish.",
+  } as const;
+  const operationUnavailable = (sessionId: string) =>
+    sessionOperations.isDeleting(sessionId) ? deletionInProgress : sessionBusy;
+  const providerChangeInProgress = {
+    ok: false,
+    error: "Provider settings are changing. Wait for the destination disclosure to update.",
+  } as const;
+  const handleLibrary = <TArgs extends unknown[], TResult>(
+    channel: string,
+    handler: (event: IpcMainInvokeEvent, ...args: TArgs) => TResult,
+  ): void => {
+    ipcMain.handle(channel, authorizeLibraryIpcHandler(getLibraryWindow, handler));
+  };
+
   ipcMain.handle(IPC.stop, () => recorder.stop());
   ipcMain.handle(IPC.discard, () => recorder.discard());
   ipcMain.handle(IPC.microphone, (_event, enabled: boolean) =>
@@ -151,11 +211,22 @@ export function registerIpc(
   ipcMain.handle(IPC.status, () => recorder.status());
   ipcMain.handle(IPC.marker, (_event, note: string) => recorder.marker(note));
   ipcMain.handle(IPC.doctor, () => runDoctor());
-  ipcMain.handle(IPC.copilotSignIn, () => openCopilotSignIn());
+  handleLibrary(IPC.copilotSignIn, () => openCopilotSignIn());
   ipcMain.handle(IPC.narrationStatus, () => narration.status());
   ipcMain.handle(IPC.narrationDownload, () => narration.downloadModel());
-  ipcMain.handle(IPC.narrationTranscribe, (_event, sessionId: string) =>
-    narration.transcribeSession(sessionId),
+  handleLibrary(
+    IPC.narrationTranscribe,
+    async (_event, sessionId: string): Promise<NarrationActionResult> => {
+      if (!isValidSessionId(sessionId)) return { ok: false, error: "Unknown session." };
+      const attempt = await sessionOperations.runOperation(
+        sessionId,
+        () => narration.transcribeSession(sessionId),
+      );
+      if (!attempt.acquired) {
+        return attempt.reason === "deleting" ? deletionInProgress : sessionBusy;
+      }
+      return attempt.value;
+    },
   );
 
   const resolveSessionId = (sessionId?: string): string | null => {
@@ -173,26 +244,23 @@ export function registerIpc(
 
   /**
    * Run the on-device pre-send scan and build the redaction context threaded into
-   * the describer. Gated by the single protection opt-out (on by default): when it
-   * is on, the text layers (secretlint + structured PII, which need no model) mask
-   * the outgoing text and the frame-OCR layer blurs on-screen matches once its model
-   * is ready; when the user has opted out, nothing is scanned and raw text + frames
-   * are sent. Non-blocking: a scan failure still lets analysis run — text goes out
-   * unmasked but frames are withheld so an error can't leak on-screen secrets.
+   * the describer. Text scanning is mandatory. Screen images are available only
+   * when the local OCR layer is enabled and ready; otherwise they are withheld.
+   * A scanner failure blocks analysis instead of failing open.
    */
   const buildRedaction = async (
     sessionId: string,
+    providerBoundInputs: readonly unknown[] = [],
   ): Promise<{ redaction: RedactionContext; report?: SensitiveReport }> => {
-    // Protection is a single opt-out covering BOTH layers: masking secrets/PII in the
-    // outgoing text AND blurring them in screen images. On by default; when the user
-    // turns it off they've accepted sending the recording unredacted (better analysis
-    // fidelity, no safety net), so we scan nothing and serve raw text + frames.
-    if (!sensitiveModels.isAdvancedEnabled()) {
-      return { redaction: { redactText: (t) => t, frameRedactor: INACTIVE_FRAME_REDACTOR } };
-    }
     try {
-      const { report, values } = await scanSession(sessionId);
-      const redactText = buildRedactor(values);
+      const { report, values, redactText } =
+        await buildMandatoryProviderTextRedaction(sessionId, { providerBoundInputs });
+      if (!sensitiveModels.isAdvancedEnabled()) {
+        return {
+          redaction: { redactText, frameRedactor: WITHHOLD_FRAME_REDACTOR },
+          report,
+        };
+      }
       // Blur on-screen matches in frames too. If the OCR model is still provisioning
       // (typically a fresh first run) wait briefly for it rather than dropping frames;
       // only withhold if it can't be made ready in time (so Analyze never hangs, e.g.
@@ -200,14 +268,9 @@ export function registerIpc(
       await sensitiveModels.ensureReady();
       const frameRedactor = new OcrFrameRedactor({ ocr: sensitiveModels.getOcr(), knownValues: values });
       return { redaction: { redactText, frameRedactor }, report };
-    } catch (err) {
-      log.warn("sensitive scan failed; proceeding without text redaction:", err instanceof Error ? err.message : err);
-      // Protection is on but the scan threw: we have no values to mask text with, but we
-      // must NOT serve raw frames, so withhold them so a scan error can't leak on-screen
-      // secrets.
-      return {
-        redaction: { redactText: (t) => t, frameRedactor: WITHHOLD_FRAME_REDACTOR },
-      };
+    } catch {
+      log.warn("sensitive pre-send scan failed; analysis blocked");
+      throw new Error("The on-device sensitive-data check failed, so nothing was sent for analysis.");
     }
   };
 
@@ -231,68 +294,90 @@ export function registerIpc(
     return images ? { ...report, images } : report;
   };
 
-  ipcMain.handle(
+  handleLibrary(
     IPC.analyze,
     async (_event, sessionId?: string): Promise<AnalyzeResult> => {
       const id = resolveSessionId(sessionId);
       if (!id) return { ok: false, error: "No completed session to analyze yet." };
       if (!isValidSessionId(id)) return { ok: false, error: "Unknown session." };
-      // Transcribe any recorded voice first so analysis never silently runs without
-      // the user's spoken intent. Downloads the model on first use. Best-effort: a
-      // failure here falls through to analyzing without voice (the error is surfaced
-      // via the narration status affordance and the audio stays saved).
-      await narration.ensureTranscribedForAnalysis(id);
-      // On-device pre-send redaction (non-blocking): mask secrets/credentials/PII in
-      // every outgoing text field — and, under Advanced protection, blur on-screen
-      // text in frames — before anything reaches GitHub Copilot. Analysis always
-      // proceeds; the (raw-value-free) report is returned purely for a UI summary.
-      const { redaction, report } = await buildRedaction(id);
+      if (isProviderSwitching()) return providerChangeInProgress;
+      if (!sessionOperations.beginOperation(id)) return operationUnavailable(id);
       try {
+        // Transcribe any recorded voice first so analysis never silently runs without
+        // the user's spoken intent. A failure falls through with the existing visible
+        // narration warning and the audio remains saved.
+        await narration.ensureTranscribedForAnalysis(id);
+        // Mandatory pre-send scan: text is masked, and frames are either locally
+        // redacted or withheld, before any configured provider is invoked.
+        const { redaction, report } = await buildRedaction(id);
         const analysis = await describer.analyze(id, redaction);
         const review = summarizeProtection(report, redaction);
         saveSensitiveReport(id, review);
         return { ok: true, analysis, review };
       } catch (err) {
-        const error = err instanceof Error ? err.message : String(err);
-        log.warn("analyze failed:", error);
+        const error = rendererSafeWorkflowError(
+          err,
+          "Analysis failed before a validated result was produced.",
+        );
+        log.warn("analysis failed before a validated result was produced");
         return { ok: false, error };
+      } finally {
+        sessionOperations.endOperation(id);
       }
     },
   );
 
-  ipcMain.handle(
+  handleLibrary(
     IPC.analyzeFeedback,
     async (_event, input: AnalysisFeedbackInput): Promise<AnalyzeResult> => {
-      if (!isValidSessionId(input?.sessionId)) return { ok: false, error: "Unknown session." };
-      // Re-scan + rebind the redactor so the feedback round stays masked too.
-      const { redaction, report } = await buildRedaction(input.sessionId);
+      const parsedInput = AnalysisFeedbackInputSchema.safeParse(input);
+      if (!parsedInput.success) {
+        return { ok: false, error: "The analysis feedback request is invalid." };
+      }
+      const request = parsedInput.data;
+      if (!isValidSessionId(request.sessionId)) return { ok: false, error: "Unknown session." };
+      if (isProviderSwitching()) return providerChangeInProgress;
+      if (!sessionOperations.beginOperation(request.sessionId)) {
+        return operationUnavailable(request.sessionId);
+      }
       try {
+        const feedback = { overall: request.overall, steps: request.steps };
+        // Re-scan + rebind the redactor so the feedback round stays masked too.
+        const { redaction, report } = await buildRedaction(request.sessionId, [feedback]);
         const analysis = await describer.feedback(
-          input.sessionId,
-          { overall: input.overall, steps: input.steps ?? [] },
+          request.sessionId,
+          feedback,
           redaction,
         );
         const review = summarizeProtection(report, redaction);
-        saveSensitiveReport(input.sessionId, review);
+        saveSensitiveReport(request.sessionId, review);
         return { ok: true, analysis, review };
       } catch (err) {
-        const error = err instanceof Error ? err.message : String(err);
-        log.warn("feedback failed:", error);
+        const error = rendererSafeWorkflowError(
+          err,
+          "Analysis feedback failed before a validated revision was produced.",
+        );
+        log.warn("analysis feedback failed before a validated revision was produced");
         return { ok: false, error };
+      } finally {
+        sessionOperations.endOperation(request.sessionId);
       }
     },
   );
 
-  ipcMain.handle(IPC.getAnalysis, (_event, sessionId: string) =>
+  handleLibrary(IPC.getAnalysis, (_event, sessionId: string) =>
     isValidSessionId(sessionId) ? loadPersistedAnalysis(sessionId) : null,
   );
 
-  ipcMain.handle(IPC.sensitiveGetReport, (_event, sessionId: string) =>
+  handleLibrary(IPC.sensitiveGetReport, (_event, sessionId: string) =>
     isValidSessionId(sessionId) ? loadSensitiveReport(sessionId) : null,
   );
 
-  ipcMain.handle(IPC.updateAnalysis, async (_event, input: AnalysisEditInput): Promise<AnalyzeResult> => {
+  handleLibrary(IPC.updateAnalysis, async (_event, input: AnalysisEditInput): Promise<AnalyzeResult> => {
     if (!isValidSessionId(input?.sessionId)) return { ok: false, error: "Unknown session." };
+    if (!sessionOperations.beginOperation(input.sessionId)) {
+      return operationUnavailable(input.sessionId);
+    }
     try {
       const analysis = await describer.edit(input.sessionId, {
         title: input.title,
@@ -300,24 +385,40 @@ export function registerIpc(
         steps: input.steps,
       });
       return { ok: true, analysis };
-    } catch (err) {
-      const error = err instanceof Error ? err.message : String(err);
-      log.warn("update failed:", error);
-      return { ok: false, error };
+    } catch {
+      log.warn("analysis update failed validation or persistence");
+      return { ok: false, error: "The analysis edit could not be safely applied." };
+    } finally {
+      sessionOperations.endOperation(input.sessionId);
     }
   });
 
-  ipcMain.handle(IPC.cancelAnalysis, async (_event, sessionId: string) => {
+  handleLibrary(IPC.cancelAnalysis, async (_event, sessionId: string) => {
     if (isValidSessionId(sessionId)) await describer.cancel(sessionId);
     return { ok: true };
   });
 
-  ipcMain.handle(IPC.listSessions, () => listSessions());
+  ipcMain.handle(
+    IPC.sessionCounts,
+    authorizeExactWindowIpcHandler(
+      getRecorderWindow,
+      SESSION_COUNTS_ACCESS_DENIED,
+      async (): Promise<SessionCounts> => deriveSessionCounts(await listSessions()),
+    ),
+  );
 
-  ipcMain.handle(IPC.deleteSession, async (_event, sessionId: string): Promise<DeleteSessionResult> => {
+  handleLibrary(IPC.listSessions, () => listSessions());
+
+  handleLibrary(IPC.deleteSession, async (_event, sessionId: string): Promise<DeleteSessionResult> => {
     if (!isValidSessionId(sessionId)) return { ok: false, error: "Unknown session." };
     if (recorder.status().sessionId === sessionId) {
       return { ok: false, error: "You can't delete a recording while it's still in progress." };
+    }
+    if (recorder.isPostProcessing(sessionId)) {
+      return {
+        ok: false,
+        error: "This recording is still being processed. Wait for that to finish before deleting it.",
+      };
     }
     if (describer.isAnalyzing(sessionId)) {
       return { ok: false, error: "This recording is being analyzed. Cancel that first, then delete." };
@@ -334,6 +435,9 @@ export function registerIpc(
         error: "This recording is being turned into an automation. Cancel that first, then delete.",
       };
     }
+    if (!sessionOperations.beginDeletion(sessionId)) {
+      return { ok: false, error: "This recording is busy or already being deleted." };
+    }
     try {
       await describer.forget(sessionId); // release any idle agent holding the folder
       await builder.forget(sessionId);
@@ -341,14 +445,15 @@ export function registerIpc(
       await deleteSession(sessionId);
       recorder.forgetSession(sessionId); // clear the "last completed" pointer if it was this one
       return { ok: true };
-    } catch (err) {
-      const error = err instanceof Error ? err.message : String(err);
-      log.warn("delete failed:", error);
-      return { ok: false, error };
+    } catch {
+      log.warn("session deletion failed");
+      return { ok: false, error: "The recording could not be deleted." };
+    } finally {
+      sessionOperations.endDeletion(sessionId);
     }
   });
 
-  ipcMain.handle(
+  handleLibrary(
     IPC.exportDebugBundle,
     async (event, sessionId: string): Promise<DebugBundleResult> => {
       if (!isValidSessionId(sessionId)) return { ok: false, error: "Unknown session." };
@@ -378,35 +483,51 @@ export function registerIpc(
         await writeDebugBundle(sessionId, result.filePath, buildDebugInfo(sessionId));
         shell.showItemInFolder(result.filePath); // hand the file to the user to attach
         return { ok: true, path: result.filePath };
-      } catch (err) {
-        const error = err instanceof Error ? err.message : String(err);
-        log.warn("debug bundle failed:", error);
-        return { ok: false, error };
+      } catch {
+        log.warn("debug bundle export failed");
+        return { ok: false, error: "The diagnostic bundle could not be created." };
       }
     },
   );
 
-  ipcMain.handle(IPC.buildSkill, async (_event, input: SkillBuildInput): Promise<SkillPlanResult> => {
-    if (!isValidSessionId(input?.sessionId)) return { ok: false, error: "Unknown session." };
+  handleLibrary(IPC.buildSkill, async (_event, input: SkillBuildInput): Promise<SkillPlanResult> => {
+    const parsedInput = SkillBuildInputSchema.safeParse(input);
+    if (!parsedInput.success) return { ok: false, error: "The Skill planning request is invalid." };
+    const request = parsedInput.data;
+    if (!isValidSessionId(request.sessionId)) return { ok: false, error: "Unknown session." };
+    if (isProviderSwitching()) return providerChangeInProgress;
+    if (!sessionOperations.beginOperation(request.sessionId)) {
+      return operationUnavailable(request.sessionId);
+    }
     try {
-      const plan = await builder.build(input);
+      const { redactText } = await buildMandatoryProviderTextRedaction(request.sessionId, {
+        providerBoundInputs: request.feedback === undefined ? [] : [request.feedback],
+      });
+      const plan = await builder.build(request, redactText);
       return { ok: true, plan };
     } catch (err) {
-      const error = err instanceof Error ? err.message : String(err);
-      log.warn("build skill failed:", error);
+      const error = rendererSafeWorkflowError(
+        err,
+        "Skill planning failed before a validated plan was produced.",
+      );
+      log.warn("Skill planning failed before a validated plan was produced");
       return { ok: false, error };
+    } finally {
+      sessionOperations.endOperation(request.sessionId);
     }
   });
 
-  ipcMain.handle(
+  handleLibrary(
     IPC.createSkill,
     async (
       event,
       sessionId: string,
-      plan?: SkillPlan,
+      plan: SkillPlan,
       placement: SkillPlacement = "install",
     ): Promise<SkillCreateResult> => {
       if (!isValidSessionId(sessionId)) return { ok: false, error: "Unknown session." };
+      if (isProviderSwitching()) return providerChangeInProgress;
+      if (!sessionOperations.beginOperation(sessionId)) return operationUnavailable(sessionId);
       try {
         let target: SkillTarget = { kind: "install" };
         if (placement === "export") {
@@ -424,72 +545,107 @@ export function registerIpc(
           if (result.canceled || result.filePaths.length === 0) return { ok: false, canceled: true };
           target = { kind: "export", dir: result.filePaths[0] };
         }
+        // Final Skill export is deterministic and local-only. No provider turn or
+        // sensitive-data detector is needed after the reviewed plan is approved.
         const { skill, path: file } = await builder.create(sessionId, plan, target);
         return { ok: true, skill, path: file, placement };
       } catch (err) {
-        const error = err instanceof Error ? err.message : String(err);
-        log.warn("create skill failed:", error);
+        const error = "The reviewed Skill could not be safely created.";
+        if (err instanceof Error && err.name === "UnauthorizedAllowedToolsError") {
+          log.warn("create skill rejected an unauthorized allowed-tools request");
+        } else {
+          log.warn("reviewed Skill creation failed");
+        }
         return { ok: false, error };
+      } finally {
+        sessionOperations.endOperation(sessionId);
       }
     },
   );
 
-  ipcMain.handle(IPC.getSkill, (_event, sessionId: string) =>
+  handleLibrary(IPC.getSkill, (_event, sessionId: string) =>
     isValidSessionId(sessionId) ? loadPersistedSkill(sessionId) : null,
   );
 
-  ipcMain.handle(IPC.cancelSkill, async (_event, sessionId: string) => {
+  handleLibrary(IPC.cancelSkill, async (_event, sessionId: string) => {
     if (isValidSessionId(sessionId)) await builder.cancel(sessionId);
     return { ok: true };
   });
 
-  ipcMain.handle(IPC.revealSkill, (_event, sessionId: string) => {
+  handleLibrary(IPC.revealSkill, (_event, sessionId: string) => {
     if (!isValidSessionId(sessionId)) return { ok: false };
     const skill = loadPersistedSkill(sessionId);
-    if (skill?.exportedPath) shell.showItemInFolder(skill.exportedPath);
-    return { ok: true };
+    return revealOwnedArtifact(
+      skill,
+      () => assertPersistedSkillRevealTarget(sessionId),
+      (target) => shell.showItemInFolder(target),
+    );
   });
 
-  ipcMain.handle(
+  handleLibrary(
     IPC.buildAutomation,
     async (_event, input: AutomationBuildInput): Promise<AutomationPlanResult> => {
-      if (!isValidSessionId(input?.sessionId)) return { ok: false, error: "Unknown session." };
+      const parsedInput = AutomationBuildInputSchema.safeParse(input);
+      if (!parsedInput.success) {
+        return { ok: false, error: "The Automation planning request is invalid." };
+      }
+      const request = parsedInput.data;
+      if (!isValidSessionId(request.sessionId)) return { ok: false, error: "Unknown session." };
+      if (isProviderSwitching()) return providerChangeInProgress;
+      if (!sessionOperations.beginOperation(request.sessionId)) {
+        return operationUnavailable(request.sessionId);
+      }
       try {
-        const plan = await automationBuilder.build(input);
+        const { redactText } = await buildMandatoryProviderTextRedaction(request.sessionId, {
+          providerBoundInputs: request.feedback === undefined ? [] : [request.feedback],
+        });
+        const plan = await automationBuilder.build(request, redactText);
         return { ok: true, plan };
       } catch (err) {
-        const error = err instanceof Error ? err.message : String(err);
-        log.warn("build automation failed:", error);
+        const error = rendererSafeWorkflowError(
+          err,
+          "Automation planning failed before a validated plan was produced.",
+        );
+        log.warn("Automation planning failed before a validated plan was produced");
         return { ok: false, error };
+      } finally {
+        sessionOperations.endOperation(request.sessionId);
       }
     },
   );
 
-  ipcMain.handle(IPC.createAutomation, async (_event, sessionId: string, plan?: AutomationPlan): Promise<AutomationCreateResult> => {
+  handleLibrary(IPC.createAutomation, async (_event, sessionId: string, plan: AutomationPlan): Promise<AutomationCreateResult> => {
     if (!isValidSessionId(sessionId)) return { ok: false, error: "Unknown session." };
+    if (isProviderSwitching()) return providerChangeInProgress;
+    if (!sessionOperations.beginOperation(sessionId)) return operationUnavailable(sessionId);
     try {
+      // Export is deterministic and local-only: no provider turn or detector is needed.
       const { automation, path: file } = await automationBuilder.create(sessionId, plan);
       return { ok: true, automation, path: file };
-    } catch (err) {
-      const error = err instanceof Error ? err.message : String(err);
-      log.warn("create automation failed:", error);
-      return { ok: false, error };
+    } catch {
+      log.warn("reviewed Automation creation failed");
+      return { ok: false, error: "The reviewed Automation could not be safely created." };
+    } finally {
+      sessionOperations.endOperation(sessionId);
     }
   });
 
-  ipcMain.handle(IPC.getAutomation, (_event, sessionId: string) =>
+  handleLibrary(IPC.getAutomation, (_event, sessionId: string) =>
     isValidSessionId(sessionId) ? loadPersistedAutomation(sessionId) : null,
   );
 
-  ipcMain.handle(IPC.cancelAutomation, async (_event, sessionId: string) => {
+  handleLibrary(IPC.cancelAutomation, async (_event, sessionId: string) => {
     if (isValidSessionId(sessionId)) await automationBuilder.cancel(sessionId);
     return { ok: true };
   });
 
-  ipcMain.handle(IPC.revealAutomation, (_event, sessionId: string) => {
+  handleLibrary(IPC.revealAutomation, (_event, sessionId: string) => {
     if (!isValidSessionId(sessionId)) return { ok: false };
     const automation = loadPersistedAutomation(sessionId);
-    if (automation?.exportedPath) shell.showItemInFolder(automation.exportedPath);
-    return { ok: true };
+    return revealOwnedArtifact(
+      automation,
+      () => assertPersistedAutomationRevealTarget(sessionId),
+      (target) => shell.showItemInFolder(target),
+    );
   });
 }

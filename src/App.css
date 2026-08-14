@@ -1531,6 +1531,40 @@ button:focus-visible,
   padding: 16px 16px 10px;
 }
 
+.provider-nav {
+  margin: 0 12px 10px;
+  padding: 9px 11px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+
+.provider-nav:hover,
+.provider-nav.active {
+  border-color: var(--signal);
+  background: var(--surface-2);
+}
+
+.provider-nav span {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.provider-nav small {
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 9px;
+}
+
 .lib-list-scroll {
   flex: 1;
   overflow-y: auto;
@@ -1712,6 +1746,239 @@ button:focus-visible,
   display: flex;
 }
 
+/* --- Provider settings --------------------------------------------------- */
+
+.provider-settings {
+  width: 100%;
+  height: 100vh;
+  overflow-y: auto;
+  padding: 24px;
+  user-select: text;
+}
+
+.provider-settings.loading {
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+}
+
+.provider-settings-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 24px;
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--line);
+}
+
+.provider-settings h1 {
+  margin: 5px 0 4px;
+  font-size: 24px;
+}
+
+.provider-settings-head p,
+.provider-actions p,
+.provider-destination p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.provider-active {
+  min-width: 180px;
+  display: flex;
+  flex-direction: column;
+  align-self: flex-start;
+  gap: 2px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.provider-active span,
+.provider-active small {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 9px;
+  overflow-wrap: anywhere;
+}
+
+.provider-choice {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin: 20px 0;
+  padding: 0;
+  border: 0;
+}
+
+.provider-choice legend {
+  grid-column: 1 / -1;
+  margin-bottom: 6px;
+  font-weight: 600;
+}
+
+.provider-choice label {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  cursor: pointer;
+}
+
+.provider-choice label:has(input:checked) {
+  border-color: var(--signal);
+  background: var(--signal-dim);
+}
+
+.provider-choice label span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.provider-choice small,
+.provider-fields small {
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.provider-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.provider-fields > label:not(.provider-check) {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.provider-fields input[type="url"],
+.provider-fields input[type="text"],
+.provider-fields input[type="password"] {
+  width: 100%;
+  min-width: 0;
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--deck);
+  color: var(--text);
+  font: 12px var(--mono);
+}
+
+.provider-fields input:focus-visible {
+  outline: 2px solid var(--signal);
+  outline-offset: 2px;
+}
+
+.provider-key-row {
+  display: flex;
+  gap: 8px;
+}
+
+.provider-key-row .secondary {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.provider-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.provider-destination,
+.provider-config-path {
+  margin-top: 16px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-2);
+}
+
+.provider-destination {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.provider-destination code,
+.provider-config-path code {
+  color: var(--muted);
+  font: 10px var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.provider-config-path {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.provider-config-path > span {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11px;
+}
+
+.provider-message {
+  margin-top: 14px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.provider-message.error {
+  border: 1px solid var(--rec);
+}
+
+.provider-message.warning {
+  border: 1px solid var(--warn);
+}
+
+.provider-message.success {
+  border: 1px solid var(--go);
+}
+
+.provider-actions {
+  position: sticky;
+  bottom: -24px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 20px -24px -24px;
+  padding: 14px 24px;
+  border-top: 1px solid var(--line);
+  background: color-mix(in srgb, var(--deck) 94%, transparent);
+  backdrop-filter: blur(8px);
+}
+
+.provider-actions p {
+  flex: 1;
+}
+
 .detail-empty {
   flex: 1;
   display: flex;
@@ -1747,6 +2014,25 @@ button:focus-visible,
   gap: 10px;
   padding: 16px 22px;
   border-bottom: 1px solid var(--line);
+}
+
+.ws-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.provider-route-chip {
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--muted);
+  background: var(--surface);
+  font: 9px var(--mono);
 }
 
 .ws-titles {
@@ -1841,6 +2127,23 @@ button:focus-visible,
   margin: 0;
   color: var(--text);
   font-size: 14px;
+}
+
+.analysis-destination {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-width: 620px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.analysis-destination strong {
+  color: var(--text);
 }
 
 .analyze-disclosure {
@@ -2682,6 +2985,83 @@ button:focus-visible,
   color: var(--text);
 }
 
+.sb-tools-review {
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-2);
+}
+
+.sb-tools-input {
+  min-height: 72px;
+  width: 100%;
+  resize: vertical;
+  box-sizing: border-box;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  padding: 9px 10px;
+  font: 12px/1.5 var(--mono);
+}
+
+.sb-tools-input:focus-visible {
+  outline: 2px solid var(--signal);
+  outline-offset: 1px;
+}
+
+.sb-plan-prose {
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+
+.sb-values-review {
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.sb-value-row {
+  display: grid;
+  grid-template-columns: minmax(110px, 0.8fr) minmax(140px, 1fr) minmax(180px, 1.5fr) auto;
+  align-items: end;
+  gap: 8px;
+}
+
+.sb-value-row label,
+.step-kind-edit,
+.step-tool-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.sb-value-row input,
+.sb-value-row textarea,
+.step-kind-edit select {
+  box-sizing: border-box;
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--text);
+  padding: 7px 8px;
+  font: 12px/1.4 var(--mono);
+}
+
+.sb-value-row textarea {
+  min-height: 36px;
+  resize: vertical;
+}
+
+.sb-value-add {
+  align-self: flex-start;
+}
+
 .sb-muted {
   color: var(--muted) !important;
 }
@@ -3207,6 +3587,23 @@ button:focus-visible,
   gap: 10px;
   flex-wrap: wrap;
   padding-left: 2px;
+}
+
+.step-kind-edit select {
+  min-width: 120px;
+}
+
+.step-tool-edit {
+  flex: 1 1 180px;
+}
+
+.step-tool-edit .step-tool {
+  display: block;
+  min-height: 18px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 6px 8px;
+  background: var(--surface);
 }
 
 /* --- "+ Add …" — a quiet, intentional affordance ------------------------- */

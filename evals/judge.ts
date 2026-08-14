@@ -3,9 +3,9 @@
 // (`--judge`); the deterministic rubric in scoring.ts is the primary signal. This
 // adds a qualitative, human-like second opinion for the overnight report.
 
-import { approveAll, CopilotClient, type Tool } from "@github/copilot-sdk";
-
 import type { Analysis } from "../common/analysis";
+import { CopilotAgentRuntime } from "../electron/agent-runtime/copilot-runtime";
+import type { AgentTool } from "../electron/agent-runtime/types";
 import type { Scenario } from "./scenario";
 
 export interface JudgeResult {
@@ -44,11 +44,10 @@ export async function judgeAnalysis(
   analysis: Analysis,
   model?: string,
 ): Promise<JudgeResult> {
-  const client = new CopilotClient();
-  await client.start();
+  const runtime = new CopilotAgentRuntime("EvalJudge");
   try {
     const holder: { result: JudgeResult | undefined } = { result: undefined };
-    const submit: Tool = {
+    const submit: AgentTool = {
       name: "submit_judgement",
       description: "Submit your final faithfulness grade (0–5) for the produced analysis.",
       parameters: {
@@ -61,6 +60,7 @@ export async function judgeAnalysis(
         required: ["score", "verdict"],
         additionalProperties: false,
       },
+      completesRun: true,
       handler: (raw) => {
         const r = (raw ?? {}) as { score?: number; verdict?: string; reasons?: string };
         holder.result = {
@@ -73,19 +73,16 @@ export async function judgeAnalysis(
       },
     };
 
-    const session = await client.createSession({
-      systemMessage: { mode: "append", content: JUDGE_INSTRUCTIONS },
+    const session = await runtime.createSession({
+      systemInstructions: JUDGE_INSTRUCTIONS,
       tools: [submit],
-      onPermissionRequest: approveAll,
-      enableHostGitOperations: false,
-      infiniteSessions: { enabled: false },
       ...(model ? { model } : {}),
     });
-    await session.sendAndWait(renderPrompt(scenario, analysis), 120_000);
-    await session.disconnect().catch(() => undefined);
+    await session.run(renderPrompt(scenario, analysis), { timeoutMs: 120_000 });
+    await session.dispose().catch(() => undefined);
     if (!holder.result) throw new Error("judge did not submit a grade");
     return holder.result;
   } finally {
-    await client.stop().catch(() => undefined);
+    await runtime.dispose().catch(() => undefined);
   }
 }

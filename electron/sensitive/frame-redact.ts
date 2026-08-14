@@ -27,16 +27,12 @@ function sharp(): Sharp | null {
   if (sharpMod === undefined) {
     try {
       sharpMod = require("sharp") as Sharp;
-    } catch (err) {
-      log.warn("sharp unavailable; frame blur disabled:", message(err));
+    } catch {
+      log.warn("sharp is unavailable; frame protection is disabled.");
       sharpMod = null;
     }
   }
   return sharpMod;
-}
-
-function message(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
 }
 
 interface Rect {
@@ -56,6 +52,8 @@ export interface FrameBoxOptions {
   knownValues?: string[];
   /** Padding added around each detected word box, in pixels. */
   padding?: number;
+  /** Deterministic detector seam for fail-closed tests. */
+  secretScanner?: typeof scanSecrets;
 }
 
 /**
@@ -85,7 +83,11 @@ export async function sensitiveFrameBoxes(words: OcrWord[], opts: FrameBoxOption
     spans.push({ start, end: joined.length, word });
   }
 
-  const matches = await matchesInOcrText(joined, knownValues);
+  const matches = await matchesInOcrText(
+    joined,
+    knownValues,
+    opts.secretScanner ?? scanSecrets,
+  );
   if (matches.length === 0) return [];
 
   const rects: FrameBox[] = [];
@@ -105,8 +107,12 @@ export async function sensitiveFrameBoxes(words: OcrWord[], opts: FrameBoxOption
 async function matchesInOcrText(
   text: string,
   knownValues: string[],
+  secretScanner: typeof scanSecrets,
 ): Promise<SensitiveMatch[]> {
-  const secrets = await scanSecrets(text);
+  // Per-frame detector failure must withhold the frame. Best-effort mode would
+  // turn a Secretlint failure into an empty match set and could serve unprotected
+  // pixels despite Advanced protection being active.
+  const secrets = await secretScanner(text, { strict: true });
   const pii = scanStructuredPii(text);
   // Frame-only, reading-independent structural detection: locates secret-shaped
   // regions (high-entropy tokens, credential assignments) even when OCR garbles
@@ -142,7 +148,6 @@ function boxFor(word: OcrWord, width: number, height: number, padding: number): 
 /**
  * Redacts sensitive regions from screen frames before they're sent. The get_frames
  * tool uses the flags to decide policy:
- *   - `active` false → Advanced protection is off; serve raw frames (baseline).
  *   - `active` true, `ready` false → assets still loading; WITHHOLD frames.
  *   - `active` true, `ready` true → blur detected regions per frame.
  */
@@ -168,14 +173,6 @@ export interface FrameRedactionStats {
 }
 
 const NO_FRAME_STATS: FrameRedactionStats = Object.freeze({ framesBlurred: 0, regionsBlurred: 0 });
-
-/** A no-op redactor for when Advanced protection is off — frames pass through. */
-export const INACTIVE_FRAME_REDACTOR: FrameRedactor = {
-  active: false,
-  ready: true,
-  stats: NO_FRAME_STATS,
-  redactFrame: async () => null,
-};
 
 /** A fail-safe redactor for when Advanced protection is ON but the scan could not
  *  run (e.g. it threw): `active` with `ready:false` makes get_frames WITHHOLD every
@@ -231,8 +228,8 @@ export class OcrFrameRedactor implements FrameRedactor {
     let result: Buffer | null;
     try {
       result = await this.buildRedactedFrame(sourceFramePath);
-    } catch (err) {
-      log.warn("frame redaction failed:", message(err));
+    } catch {
+      log.warn("frame redaction failed; the frame was withheld.");
       result = null;
     }
     this.cache.set(sourceFramePath, result);

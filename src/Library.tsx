@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { Analysis, AnalysisStep } from "../common/analysis";
+import type { AgentProviderSettings } from "../common/provider-settings";
 import type {
   AnalyzeProgress,
   AutomationBuildProgress,
@@ -21,6 +22,8 @@ import type {
 import {
   ARCHITECTURES,
   DEFAULT_TARGET,
+  normalizeAllowedTools,
+  SkillPlanSchema,
   TARGETS,
   buildTargetFor,
 } from "../common/skill";
@@ -40,13 +43,18 @@ import {
 import { formatBytes, formatDur, formatWhen, shortLabel } from "./format";
 import { skillPlacementModel, skillTargetFor } from "./skill-placement";
 import { SensitiveReview } from "./SensitiveReview";
+import { ProviderSettings } from "./ProviderSettings";
+
+type LibraryView = "sessions" | "provider";
 
 export function Library() {
+  const [view, setView] = useState<LibraryView>("sessions");
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [narrationStatus, setNarrationStatus] = useState<NarrationStatus | null>(null);
+  const [providerSettings, setProviderSettings] = useState<AgentProviderSettings | null>(null);
 
   const loadSessions = useCallback(async () => {
     const list = await window.skillRecorder.listSessions();
@@ -61,6 +69,11 @@ export function Library() {
       if (s.state !== "recording") void loadSessions();
     });
   }, [loadSessions]);
+
+  useEffect(() => {
+    void window.skillRecorder.agentSettings().then(setProviderSettings);
+    return window.skillRecorder.onAgentSettingsChanged(setProviderSettings);
+  }, []);
 
   useEffect(() => {
     void window.skillRecorder.narrationStatus().then(setNarrationStatus);
@@ -98,6 +111,19 @@ export function Library() {
           <span className="eyebrow">Sessions</span>
           <span className="pill">{sessions.length}</span>
         </div>
+        <button
+          type="button"
+          className={`provider-nav ${view === "provider" ? "active" : ""}`}
+          aria-pressed={view === "provider"}
+          onClick={() => setView("provider")}
+        >
+          <span>Provider settings</span>
+          <small>
+            {providerSettings?.provider === "openai-compatible"
+              ? providerSettings.model || "Custom model"
+              : "GitHub Copilot"}
+          </small>
+        </button>
         {notice && (
           <button className="sess-notice" onClick={() => setNotice(null)} title="Dismiss">
             {notice}
@@ -108,17 +134,23 @@ export function Library() {
             sessions={sessions}
             loaded={loaded}
             selectedId={selectedId}
-            onSelect={setSelectedId}
+            onSelect={(id) => {
+              setSelectedId(id);
+              setView("sessions");
+            }}
             onDelete={deleteSession}
           />
         </div>
       </aside>
       <main className="lib-detail">
-        {selected ? (
+        {view === "provider" ? (
+          <ProviderSettings initial={providerSettings} onChanged={setProviderSettings} />
+        ) : selected ? (
           <AnalysisWorkspace
             key={selected.id}
             summary={selected}
             narrationStatus={narrationStatus}
+            providerSettings={providerSettings}
             onChanged={loadSessions}
           />
         ) : (
@@ -284,9 +316,8 @@ const SavedGlyph = () => (
 
 /**
  * Subtle, per-recording "download a debug bundle" affordance shown in the session
- * header. A quiet download icon packages the whole session (private capture data)
- * into a `.zip` the user can hand to us; a privacy-warning modal gates the actual
- * download. It says nothing about where to send the file — that's shared separately.
+ * header. The archive is deliberately metadata-only: capture data, provider
+ * configuration, credentials, and local paths are never added.
  */
 function DebugDownload({ sessionId }: { sessionId: string }) {
   const [phase, setPhase] = useState<"idle" | "confirm" | "saving" | "saved" | "error">("idle");
@@ -386,13 +417,13 @@ function DebugDownload({ sessionId }: { sessionId: string }) {
                   <circle cx="10" cy="12.4" r="1.1" fill="currentColor" />
                 </svg>
               </span>
-              <h2 id="debug-dl-title">Includes private information</h2>
+              <h2 id="debug-dl-title">Diagnostics only</h2>
             </header>
 
             <p className="sheet-lead" id="debug-dl-desc">
-              This bundle is everything captured in this recording — screen video, screenshots,
-              visited URLs, clipboard contents, and any voice narration and transcript. Share it
-              only with people you trust.
+              This bundle contains app/runtime metadata and availability checks. It excludes the
+              recording, screenshots, URLs, clipboard and terminal content, narration, provider
+              settings, and credentials.
             </p>
 
             <div className="sheet-actions">
@@ -452,10 +483,12 @@ function AnalysisError({ error }: { error: string }) {
 function AnalysisWorkspace({
   summary,
   narrationStatus,
+  providerSettings,
   onChanged,
 }: {
   summary: SessionSummary;
   narrationStatus: NarrationStatus | null;
+  providerSettings: AgentProviderSettings | null;
   onChanged: () => void | Promise<void>;
 }) {
   const sessionId = summary.id;
@@ -640,6 +673,7 @@ function AnalysisWorkspace({
         architecture={chosenArch}
         startedAt={summary.startedAt}
         hasSkill={summary.hasSkill}
+        providerSettings={providerSettings}
         onClose={() => {
           setLaunch("none");
           void onChanged();
@@ -655,6 +689,7 @@ function AnalysisWorkspace({
         architecture={chosenArch}
         startedAt={summary.startedAt}
         hasAutomation={summary.hasAutomation}
+        providerSettings={providerSettings}
         onClose={() => {
           setLaunch("none");
           void onChanged();
@@ -670,7 +705,18 @@ function AnalysisWorkspace({
           <span className="eyebrow">Analysis</span>
           <span className="ws-when">{formatWhen(summary.startedAt)}</span>
         </div>
-        <DebugDownload sessionId={sessionId} />
+        <div className="ws-head-actions">
+          {providerSettings && (
+            <span
+              className="provider-route-chip"
+              title={providerSettings.destination.origin}
+            >
+              {providerSettings.destination.label}
+              {providerSettings.provider === "openai-compatible" ? ` · ${providerSettings.model}` : ""}
+            </span>
+          )}
+          <DebugDownload sessionId={sessionId} />
+        </div>
       </div>
 
       <div className="ws-body">
@@ -686,6 +732,11 @@ function AnalysisWorkspace({
             <div className="voice-card-copy">
               <strong>Voice transcript added after this analysis</strong>
               <span>Re-analyze to include it. This replaces the current summary and any edits.</span>
+              {providerSettings && !providerSettings.available && (
+                <span className="voice-card-error" role="status" id="voice-reanalysis-blocked">
+                  Re-analysis is unavailable until provider settings are repaired.
+                </span>
+              )}
             </div>
             {confirmReanalysis ? (
               <div className="voice-card-actions">
@@ -694,6 +745,12 @@ function AnalysisWorkspace({
                 </button>
                 <button
                   className="secondary"
+                  disabled={!providerSettings?.available}
+                  aria-describedby={
+                    providerSettings && !providerSettings.available
+                      ? "voice-reanalysis-blocked"
+                      : undefined
+                  }
                   onClick={() => {
                     setConfirmReanalysis(false);
                     void run();
@@ -703,7 +760,16 @@ function AnalysisWorkspace({
                 </button>
               </div>
             ) : (
-              <button className="secondary" onClick={() => setConfirmReanalysis(true)}>
+              <button
+                className="secondary"
+                disabled={!providerSettings?.available}
+                aria-describedby={
+                  providerSettings && !providerSettings.available
+                    ? "voice-reanalysis-blocked"
+                    : undefined
+                }
+                onClick={() => setConfirmReanalysis(true)}
+              >
                 Re-analyze with voice
               </button>
             )}
@@ -717,23 +783,45 @@ function AnalysisWorkspace({
         {summary.processed && !analysis && !analyzing && (
           <div className="ws-empty">
             <p className="ws-empty-lead">See what you did in this recording, step by step.</p>
-            <button className="record-cta" onClick={() => void run()}>
+            <div className="analysis-destination" role="note">
+              <strong>Destination: {providerSettings?.destination.label ?? "Loading…"}</strong>
+              {providerSettings?.provider === "openai-compatible" && (
+                <span>
+                  Model {providerSettings.model} · {providerSettings.destination.origin}
+                </span>
+              )}
+              {providerSettings && (
+                <span>
+                  {providerSettings.destination.framesMayBeSent
+                    ? "Locally redacted visual frames may be sent."
+                    : "Visual frames will not be sent."}
+                </span>
+              )}
+            </div>
+            <button
+              className="record-cta"
+              onClick={() => void run()}
+              disabled={!providerSettings?.available}
+            >
               Analyze recording
             </button>
             <details className="analyze-disclosure">
-              <summary>What gets sent to GitHub Copilot</summary>
+              <summary>What gets sent for analysis</summary>
               <p>
                 When you choose Analyze, the event timeline (window and document titles, URLs, and
-                clipboard previews), plus screen images, narration text, and other content you
-                provide, are sent to GitHub&apos;s cloud service for processing by GitHub Copilot.{" "}
+                clipboard previews), narration text, and other content you provide are sent to{" "}
+                <strong>{providerSettings?.destination.label ?? "the active provider"}</strong>
+                {providerSettings?.provider === "openai-compatible"
+                  ? ` using model ${providerSettings.model} at ${providerSettings.destination.origin}. `
+                  : ". "}
+                Screen images are sent only when visual analysis is enabled and local redaction
+                succeeds.{" "}
                 <span className="cloud-analysis-caution">
                   Do not analyze a recording that may contain passwords, access tokens, API keys,
                   credentials, secrets, or other sensitive or confidential information.
                 </span>{" "}
-                By default, before anything is sent, this computer hides sensitive details like
-                passwords, keys, emails, and card or ID numbers from the text and your screen
-                images. You can turn this off in What&apos;s recorded for more accurate analysis. It
-                can miss things, so it is a safety net, not a guarantee.
+                This computer masks detected sensitive text and withholds any frame it cannot
+                safely redact. Redaction can miss things, so it reduces risk but is not a guarantee.
               </p>
             </details>
             {voicePending && (
@@ -946,17 +1034,40 @@ function TargetPicker({
 
 type BuildPhase = "loading" | "ready" | "planning" | "plan" | "creating" | "done";
 
+function BuilderDestinationDisclosure({
+  settings,
+}: {
+  settings: AgentProviderSettings | null;
+}) {
+  return (
+    <div className="analysis-destination" role="note" aria-live="polite">
+      <strong>Planning destination: {settings?.destination.label ?? "Loading…"}</strong>
+      {settings?.provider === "openai-compatible" && (
+        <span>
+          Model {settings.model} · {settings.destination.origin}
+        </span>
+      )}
+      <span>
+        Planning sends the locally masked analysis and timeline. Builder sessions are not
+        given screenshot tools.
+      </span>
+    </div>
+  );
+}
+
 function SkillBuilderView({
   sessionId,
   architecture: initialArch,
   startedAt,
   hasSkill,
+  providerSettings,
   onClose,
 }: {
   sessionId: string;
   architecture: SkillArchitecture;
   startedAt: number | null;
   hasSkill: boolean;
+  providerSettings: AgentProviderSettings | null;
   onClose: () => void;
 }) {
   const defaultPlacementFor = useCallback(
@@ -1040,12 +1151,22 @@ function SkillBuilderView({
   const place = useCallback(
     async (which: SkillPlacement) => {
       if (!plan) return;
+      let reviewedPlan: SkillPlan;
+      try {
+        reviewedPlan = SkillPlanSchema.parse({
+          ...plan,
+          allowedTools: normalizeAllowedTools(plan.allowedTools),
+        });
+      } catch {
+        setError("Fix the reviewed plan and Approved allowed tools before creating the skill.");
+        return;
+      }
       canceled.current = false;
       inFlight.current = true;
       setError(null);
       setStatusLine(which === "export" ? "Exporting the skill…" : "Writing the skill…");
       setPhase("creating");
-      const res = await window.skillRecorder.createSkill(sessionId, plan, which);
+      const res = await window.skillRecorder.createSkill(sessionId, reviewedPlan, which);
       inFlight.current = false;
       if (res.ok && res.skill) {
         setBuiltName(res.skill.name);
@@ -1080,14 +1201,22 @@ function SkillBuilderView({
           <span className="eyebrow">{phase === "done" ? "Skill" : "Create skill"}</span>
           <span className="ws-when">{formatWhen(startedAt)}</span>
         </div>
-        <button
-          className="ghost"
-          onClick={onClose}
-          disabled={busy}
-          title={phase === "done" ? "View this recording's analysis" : "Back to the analysis"}
-        >
-          {phase === "done" ? "Analysis" : "Close"}
-        </button>
+        <div className="ws-head-actions">
+          {providerSettings && phase !== "done" && (
+            <span className="provider-route-chip" title={providerSettings.destination.origin}>
+              {providerSettings.destination.label}
+              {providerSettings.provider === "openai-compatible" ? ` · ${providerSettings.model}` : ""}
+            </span>
+          )}
+          <button
+            className="ghost"
+            onClick={onClose}
+            disabled={busy}
+            title={phase === "done" ? "View this recording's analysis" : "Back to the analysis"}
+          >
+            {phase === "done" ? "Analysis" : "Close"}
+          </button>
+        </div>
       </div>
 
       <div className="ws-body">
@@ -1103,7 +1232,8 @@ function SkillBuilderView({
         {phase === "ready" && (
           <div className="sb-arch">
             <p className="sb-lead">Build a {archLabel(architecture)} skill from this recording.</p>
-            <button className="record-cta" onClick={() => void runPlan()}>
+            <BuilderDestinationDisclosure settings={providerSettings} />
+            <button className="record-cta" disabled={!providerSettings?.available} onClick={() => void runPlan()}>
               Plan the skill →
             </button>
           </div>
@@ -1142,6 +1272,29 @@ function SkillBuilderView({
               onChange={(v) => updatePlan({ description: v })}
             />
 
+            <div className="sb-sec sb-plan-prose">
+              <span className="eyebrow">Summary</span>
+              <EditableText
+                as="p"
+                multiline
+                className="ed-detail"
+                value={plan.summary}
+                placeholder="Concise summary of the reviewed skill"
+                ariaLabel="Skill summary"
+                onChange={(v) => updatePlan({ summary: v })}
+              />
+              <span className="eyebrow">Generalization</span>
+              <EditableText
+                as="p"
+                multiline
+                className="ed-detail"
+                value={plan.generalization}
+                placeholder="How this recording becomes a repeatable procedure"
+                ariaLabel="Skill generalization"
+                onChange={(v) => updatePlan({ generalization: v })}
+              />
+            </div>
+
             <div className="sb-sec">
               <span className="eyebrow">What the skill will do</span>
               <p className="sb-refine-hint">
@@ -1153,6 +1306,93 @@ function SkillBuilderView({
                 values={plan.values}
                 onChangeValues={(values) => updatePlan({ values })}
               />
+            </div>
+
+            <div className="sb-sec sb-tools-review">
+              <label className="eyebrow" htmlFor={`skill-allowed-tools-${sessionId}`}>
+                Approved allowed tools
+              </label>
+              <p id={`skill-allowed-tools-help-${sessionId}`} className="sb-refine-hint">
+                One exact capability per line. Remove anything the skill should not use; blank means none.
+              </p>
+              <textarea
+                id={`skill-allowed-tools-${sessionId}`}
+                className="sb-tools-input"
+                aria-describedby={`skill-allowed-tools-help-${sessionId}`}
+                value={plan.allowedTools.join("\n")}
+                onChange={(event) => updatePlan({
+                  allowedTools: event.currentTarget.value
+                    .split(/\r?\n/u)
+                    .map((tool) => tool.trim())
+                    .filter(Boolean),
+                })}
+                placeholder={"Read\nBash(git *)"}
+                spellCheck={false}
+              />
+            </div>
+
+            <div className="sb-sec sb-values-review">
+              <span className="eyebrow">Approved fixed values</span>
+              <p className="sb-refine-hint">
+                These exact names and literals are rendered into the skill. Remove any value that should not ship.
+              </p>
+              {plan.values.map((value, index) => (
+                <div className="sb-value-row" key={index}>
+                  <label>
+                    <span>Token id</span>
+                    <input
+                      aria-label={`Fixed value ${index + 1} token id`}
+                      value={value.id}
+                      onChange={(event) => updatePlan({
+                        values: plan.values.map((item, at) =>
+                          at === index ? { ...item, id: event.currentTarget.value } : item),
+                      })}
+                    />
+                  </label>
+                  <label>
+                    <span>Name</span>
+                    <input
+                      aria-label={`Fixed value ${index + 1} name`}
+                      value={value.name}
+                      onChange={(event) => updatePlan({
+                        values: plan.values.map((item, at) =>
+                          at === index ? { ...item, name: event.currentTarget.value } : item),
+                      })}
+                    />
+                  </label>
+                  <label className="sb-value-literal">
+                    <span>Literal</span>
+                    <textarea
+                      aria-label={`Fixed value ${index + 1} literal`}
+                      value={value.value}
+                      onChange={(event) => updatePlan({
+                        values: plan.values.map((item, at) =>
+                          at === index ? { ...item, value: event.currentTarget.value } : item),
+                      })}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="ghost"
+                    aria-label={`Remove fixed value ${index + 1}`}
+                    onClick={() => updatePlan({ values: plan.values.filter((_item, at) => at !== index) })}
+                  >
+                    Remove
+                  </button>
+                </div>
+              ))}
+              <button
+                type="button"
+                className="ghost sb-value-add"
+                onClick={() => updatePlan({
+                  values: [
+                    ...plan.values,
+                    { id: `value_${plan.values.length + 1}`, name: "", value: "" },
+                  ],
+                })}
+              >
+                Add fixed value
+              </button>
             </div>
           </div>
         )}
@@ -1221,12 +1461,14 @@ function AutomationBuilderView({
   architecture: initialArch,
   startedAt,
   hasAutomation,
+  providerSettings,
   onClose,
 }: {
   sessionId: string;
   architecture: SkillArchitecture;
   startedAt: number | null;
   hasAutomation: boolean;
+  providerSettings: AgentProviderSettings | null;
   onClose: () => void;
 }) {
   const [phase, setPhase] = useState<BuildPhase>(hasAutomation ? "loading" : "ready");
@@ -1333,14 +1575,22 @@ function AutomationBuilderView({
           <span className="eyebrow">{phase === "done" ? "Automation" : "Create automation"}</span>
           <span className="ws-when">{formatWhen(startedAt)}</span>
         </div>
-        <button
-          className="ghost"
-          onClick={onClose}
-          disabled={busy}
-          title={phase === "done" ? "View this recording's analysis" : "Back to the analysis"}
-        >
-          {phase === "done" ? "Analysis" : "Close"}
-        </button>
+        <div className="ws-head-actions">
+          {providerSettings && phase !== "done" && (
+            <span className="provider-route-chip" title={providerSettings.destination.origin}>
+              {providerSettings.destination.label}
+              {providerSettings.provider === "openai-compatible" ? ` · ${providerSettings.model}` : ""}
+            </span>
+          )}
+          <button
+            className="ghost"
+            onClick={onClose}
+            disabled={busy}
+            title={phase === "done" ? "View this recording's analysis" : "Back to the analysis"}
+          >
+            {phase === "done" ? "Analysis" : "Close"}
+          </button>
+        </div>
       </div>
 
       <div className="ws-body">
@@ -1356,7 +1606,8 @@ function AutomationBuilderView({
         {phase === "ready" && (
           <div className="sb-arch">
             <p className="sb-lead">Build a {archLabel(architecture)} automation from this recording.</p>
-            <button className="record-cta" onClick={() => void runPlan()}>
+            <BuilderDestinationDisclosure settings={providerSettings} />
+            <button className="record-cta" disabled={!providerSettings?.available} onClick={() => void runPlan()}>
               Plan the automation →
             </button>
           </div>

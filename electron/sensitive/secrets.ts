@@ -17,16 +17,23 @@ type LintSource = (args: {
   options: { config: SecretLintCoreConfig; maskSecrets?: boolean };
 }) => Promise<SecretLintCoreResult>;
 
-interface Engine {
+export interface SecretDetectorEngine {
   lintSource: LintSource;
   config: SecretLintCoreConfig;
 }
 
-let enginePromise: Promise<Engine | null> | null = null;
+export interface SecretScanOptions {
+  /** Provider-bound scans fail closed; report-only scans remain best-effort. */
+  strict?: boolean;
+  /** Deterministic test seam. Production callers use the memoized Secretlint loader. */
+  loadEngine?: () => Promise<SecretDetectorEngine | null>;
+}
 
-/** Load the core engine + rule creators once and build the config. Memoized; on
- *  failure it resolves null and future calls retry from scratch. */
-async function getEngine(): Promise<Engine | null> {
+let enginePromise: Promise<SecretDetectorEngine> | null = null;
+
+/** Load the core engine + rule creators once and build the config. A rejected load
+ *  is not cached, so a later best-effort report or strict provider scan may retry. */
+async function getEngine(): Promise<SecretDetectorEngine> {
   if (!enginePromise) {
     enginePromise = (async () => {
       const [core, preset, pattern] = await Promise.all([
@@ -36,26 +43,40 @@ async function getEngine(): Promise<Engine | null> {
       ]);
       const config = buildSecretlintConfig(preset.creator, pattern.creator);
       return { lintSource: core.lintSource as LintSource, config };
-    })().catch((err) => {
-      log.warn("secretlint failed to load:", err instanceof Error ? err.message : err);
+    })().catch((error) => {
       enginePromise = null;
-      return null;
+      throw error;
     });
   }
   return enginePromise;
 }
 
 /**
- * Scan one string for secrets/credentials. Best-effort and non-throwing: any
- * engine failure yields no matches (the structured-PII layer still
- * runs). Returns raw matches (rank 90); the caller merges layers and resolves
- * overlaps. Never logs or returns the raw value except inside the match's
- * in-memory `value` field.
+ * Scan one string for secrets/credentials. Report-only callers retain the
+ * historical best-effort, non-throwing behavior. Strict provider-bound callers
+ * receive a static failure when the detector cannot load or execute, so no turn
+ * can proceed with a partial detector set. Raw detector errors and input text are
+ * never logged or included in thrown messages.
  */
-export async function scanSecrets(text: string): Promise<SensitiveMatch[]> {
+export async function scanSecrets(
+  text: string,
+  options: SecretScanOptions = {},
+): Promise<SensitiveMatch[]> {
   if (!text || !text.trim()) return [];
-  const engine = await getEngine();
-  if (!engine) return [];
+  const strict = options.strict === true;
+  let engine: SecretDetectorEngine | null;
+  try {
+    engine = await (options.loadEngine ?? getEngine)();
+  } catch {
+    log.warn("credential detector failed to load");
+    if (strict) throw new Error("The credential detector is unavailable.");
+    return [];
+  }
+  if (!engine) {
+    log.warn("credential detector is unavailable");
+    if (strict) throw new Error("The credential detector is unavailable.");
+    return [];
+  }
   try {
     const result = await engine.lintSource({
       source: { content: text, filePath: "session.txt", ext: ".txt", contentType: "text" },
@@ -67,8 +88,9 @@ export async function scanSecrets(text: string): Promise<SensitiveMatch[]> {
       if (match) matches.push(match);
     }
     return matches;
-  } catch (err) {
-    log.warn("secret scan failed:", err instanceof Error ? err.message : err);
+  } catch {
+    log.warn("credential detector failed while scanning");
+    if (strict) throw new Error("The credential detector failed.");
     return [];
   }
 }

@@ -1,10 +1,9 @@
-import type { Tool } from "@github/copilot-sdk";
-
 import {
   AutomationPlanSchema,
   type AutomationPlan,
 } from "../../common/automation";
 import type { SkillArchitecture } from "../../common/skill";
+import type { AgentTool } from "../agent-runtime/types";
 
 /** Everything the builder's automation-specific tools are bound to for one session. */
 export interface AutomationToolContext {
@@ -96,11 +95,11 @@ const stepsSchema = {
  * no separate submit tool. The plan is zod-validated; the architecture is injected
  * server-side.
  */
-export function createAutomationBuilderTools(ctx: AutomationToolContext): Tool[] {
+export function createAutomationBuilderTools(ctx: AutomationToolContext): AgentTool[] {
   const { architecture, onPlan } = ctx;
   const progress = (m: string) => ctx.onProgress?.(m);
 
-  const proposePlan: Tool = {
+  const proposePlan: AgentTool = {
     name: "propose_automation_plan",
     description:
       "Propose your reviewable plan for the automation: how you'll generalize the task, the trigger (propose a sensible default schedule), the fixed values it hard-codes (each referenced by a {{id}} token in the step prompts), and the generalized ordered prompt-steps. Call this once per turn, then STOP so the user can review or refine it (especially the schedule).",
@@ -166,7 +165,6 @@ export function createAutomationBuilderTools(ctx: AutomationToolContext): Tool[]
           },
         },
         steps: stepsSchema,
-        model: { type: "string", description: "Optional per-automation model override." },
         skillNames: {
           type: "array",
           items: { type: "string" },
@@ -176,14 +174,14 @@ export function createAutomationBuilderTools(ctx: AutomationToolContext): Tool[]
       required: ["name", "title", "description", "trigger"],
       additionalProperties: false,
     },
+    completesRun: true,
     handler: (raw) => {
       const merged = { ...(raw as Record<string, unknown>), architecture };
       const parsed = AutomationPlanSchema.safeParse(merged);
       if (!parsed.success) {
         return {
           textResultForLlm:
-            "propose_automation_plan rejected — the payload did not match the schema. Fix these and call again:\n" +
-            parsed.error.issues.map((i) => `- ${i.path.join(".") || "(root)"}: ${i.message}`).join("\n"),
+            "propose_automation_plan rejected — the payload did not match the required schema.",
           resultType: "failure",
         };
       }

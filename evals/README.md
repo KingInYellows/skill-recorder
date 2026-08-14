@@ -45,9 +45,10 @@ For each scenario the harness:
    your real sessions are never touched).
 2. Runs the **real pipeline** — `processSession()` builds `bundle.json` +
    `description.md` exactly as the app does after Stop.
-3. Runs the **real describer** — `new Describer().analyze(id)`, the same agent the
-   app uses (reads the timeline/events, pulls frames only if ambiguous, calls
-   `submit_analysis`).
+3. Creates the repository-owned Copilot runtime, injects it into the **real
+   describer**, and runs `describer.analyze(id)` — the same provider-neutral
+   workflow the app uses (reads the timeline/events, pulls frames only if
+   ambiguous, calls `submit_analysis`).
 4. **Scores** the analysis against the scenario's rubric.
 
 ## Scoring

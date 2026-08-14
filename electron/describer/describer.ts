@@ -2,21 +2,21 @@ import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import { CAPTURED_FRAME_MANIFEST_VERSION } from "../../common/frames";
-import { approveAll, CopilotClient, type CopilotSession } from "@github/copilot-sdk";
-
 import {
+  applyAnalysisEdit,
   AnalysisSchema,
   toAnalysis,
   type Analysis,
   type AnalysisFeedback,
   type AnalysisSubmission,
 } from "../../common/analysis";
-import { COPILOT_SIGNED_OUT_ERROR, type AnalyzeProgress } from "../../common/ipc";
+import type { AnalyzeProgress } from "../../common/ipc";
 import type { SessionMeta } from "../../common/types";
-import { FrameExtractor } from "../frames/extractor";
+import { FrameExtractor, resolveSessionVideoMetadata } from "../frames/extractor";
 import { createLogger } from "../logger";
-import { copilotConnectionOption, withStartupTimeout } from "../copilot-cli-path";
+import type { AgentRuntime, AgentSession } from "../agent-runtime/types";
 import { sessionsRoot, sessionDir, isValidSessionId } from "../recorder/session-store";
+import { protectProviderTextAtUse } from "../sensitive/provider-text-redaction";
 import { DESCRIBER_INSTRUCTIONS } from "./instructions";
 import { createDescriberTools, type RedactionContext } from "./tools";
 
@@ -36,27 +36,34 @@ const KICKOFF_PROMPT =
 const NUDGE_PROMPT =
   "Please call submit_analysis now with your best analysis of the overall intent and the ordered steps.";
 
-const msg = (err: unknown) => (err instanceof Error ? err.message : String(err));
-
-interface VideoMeta {
-  file: string;
-  startEpoch: number;
-  durationMs: number;
-  framesFile?: string;
-  framesVersion?: number;
-}
-
 /** A live, resumable analysis session for one recording. */
 interface LiveSession {
   sessionId: string;
   sessionDir: string;
-  copilot: CopilotSession;
+  session: AgentSession;
   revision: number;
   feedbackLog: Analysis["feedbackLog"];
   /** Mutable capture slot the `submit_analysis` tool writes into. */
   holder: { submission: AnalysisSubmission | undefined };
   /** Mutable redaction slot; set per turn so tools mask outgoing data. */
-  redaction: { current: RedactionContext | null };
+  redaction: { current: RedactionContext };
+}
+
+function requireRedactionContext(redaction: RedactionContext): RedactionContext {
+  if (!redaction || typeof redaction.redactText !== "function") {
+    throw new Error("Provider-bound Describer redaction is required.");
+  }
+  return redaction;
+}
+
+function composeRedactionContexts(
+  previous: RedactionContext,
+  current: RedactionContext,
+): RedactionContext {
+  return {
+    redactText: (text) => current.redactText(previous.redactText(text)),
+    frameRedactor: current.frameRedactor,
+  };
 }
 
 function readJson<T>(file: string): T | null {
@@ -75,35 +82,35 @@ export function loadPersistedAnalysis(sessionId: string): Analysis | null {
   const raw = readJson<unknown>(file);
   if (!raw) return null;
   const parsed = AnalysisSchema.safeParse(raw);
-  return parsed.success ? parsed.data : null;
+  return parsed.success && parsed.data.sessionId === sessionId ? parsed.data : null;
 }
 
 /**
- * Drives the multi-turn GitHub Copilot CLI agent that turns a recording's captured
- * signals into an intent + ordered steps, and revises them from NL feedback. Owns
- * a single shared {@link CopilotClient}; keeps one live session per recording so the
+ * Drives the configured provider runtime that turns a recording's captured signals
+ * into an intent + ordered steps, and revises them from NL feedback. Keeps one live
+ * provider-neutral session per recording so the
  * feedback loop stays in the same conversation. Streams progress out via a callback.
- * The deterministic baseline `description.md` remains the fallback when Copilot is
- * unavailable (callers surface the thrown error).
+ * Provider or redaction failures are surfaced to callers and never replaced with an
+ * unreviewed fallback analysis.
  */
 export class Describer {
-  private client: CopilotClient | null = null;
-  private clientStart: Promise<CopilotClient> | null = null;
-  private model: string | undefined;
   private readonly live = new Map<string, LiveSession>();
   private readonly active = new Set<string>();
 
-  constructor(private readonly emitProgress: (p: AnalyzeProgress) => void) {}
+  constructor(
+    private readonly emitProgress: (p: AnalyzeProgress) => void,
+    private runtime: AgentRuntime,
+  ) {}
 
   /** First pass: reconstruct the session from scratch. */
-  async analyze(sessionId: string, redaction?: RedactionContext): Promise<Analysis> {
+  async analyze(sessionId: string, redaction: RedactionContext): Promise<Analysis> {
+    const requiredRedaction = requireRedactionContext(redaction);
     if (this.active.has(sessionId)) throw new Error("An analysis is already running for this session.");
     this.active.add(sessionId);
     try {
       this.emit(sessionId, "start", "Starting analysis…");
       await this.disposeLive(sessionId); // fresh conversation each explicit analyze
-      const live = await this.createLive(sessionId);
-      live.redaction.current = redaction ?? null;
+      const live = await this.createLive(sessionId, requiredRedaction);
       return await this.runTurn(live, KICKOFF_PROMPT);
     } finally {
       this.active.delete(sessionId);
@@ -111,17 +118,33 @@ export class Describer {
   }
 
   /** Later pass: fold in NL feedback and revise holistically. */
-  async feedback(sessionId: string, fb: AnalysisFeedback, redaction?: RedactionContext): Promise<Analysis> {
+  async feedback(
+    sessionId: string,
+    fb: AnalysisFeedback,
+    redaction: RedactionContext,
+  ): Promise<Analysis> {
+    const requiredRedaction = requireRedactionContext(redaction);
     if (this.active.has(sessionId)) throw new Error("An analysis is already running for this session.");
     this.active.add(sessionId);
     try {
       this.emit(sessionId, "start", "Re-analyzing with your feedback…");
-      const live = this.live.get(sessionId) ?? (await this.createLive(sessionId));
-      live.redaction.current = redaction ?? null;
+      const existing = this.live.get(sessionId);
+      const live = existing ?? (await this.createLive(sessionId, requiredRedaction));
+      if (existing) {
+        live.redaction.current = composeRedactionContexts(
+          live.redaction.current,
+          requiredRedaction,
+        );
+      }
       const prior = loadPersistedAnalysis(sessionId);
       // The feedback round is recorded in runTurn only after it produces a
       // revision, so a failed turn never leaves a phantom log entry.
-      return await this.runTurn(live, renderFeedbackPrompt(fb, prior), fb);
+      const prompt = renderFeedbackPrompt(fb, prior);
+      const providerPrompt = await protectProviderTextAtUse(
+        prompt,
+        live.redaction.current.redactText,
+      );
+      return await this.runTurn(live, providerPrompt, fb);
     } finally {
       this.active.delete(sessionId);
     }
@@ -135,15 +158,12 @@ export class Describer {
    */
   async edit(
     sessionId: string,
-    patch: { title?: string; intent?: string; steps?: Analysis["steps"] },
+    patch: unknown,
   ): Promise<Analysis> {
     if (this.active.has(sessionId)) throw new Error("Wait for the current analysis to finish before editing.");
     const prior = loadPersistedAnalysis(sessionId);
     if (!prior) throw new Error("There is no analysis to edit yet.");
-    const next: Analysis = { ...prior };
-    if (patch.title !== undefined) next.title = patch.title.trim();
-    if (patch.intent !== undefined && patch.intent.trim()) next.intent = patch.intent.trim();
-    if (patch.steps !== undefined) next.steps = patch.steps;
+    const next = applyAnalysisEdit(prior, patch);
     this.persist(sessionDir(sessionId), next);
     return next;
   }
@@ -151,12 +171,16 @@ export class Describer {
   /** Abort an in-flight run for a session. */
   async cancel(sessionId: string): Promise<void> {
     const live = this.live.get(sessionId);
-    if (live) await live.copilot.abort().catch(() => undefined);
+    if (live) await live.session.abort().catch(() => undefined);
   }
 
   /** True while an analyze/feedback turn is actively running for this session. */
   isAnalyzing(sessionId: string): boolean {
     return this.active.has(sessionId);
+  }
+
+  isBusy(): boolean {
+    return this.active.size > 0;
   }
 
   /**
@@ -176,16 +200,28 @@ export class Describer {
     for (const [id, live] of this.live) {
       if (this.active.has(id)) continue;
       this.live.delete(id);
-      await live.copilot.disconnect().catch(() => undefined);
+      await live.session.dispose().catch(() => undefined);
     }
+  }
+
+  async prepareRuntimeSwap(): Promise<void> {
+    if (this.isBusy()) throw new Error("Wait for the current analysis to finish before changing models.");
+    await this.evictIdle();
+  }
+
+  commitRuntimeSwap(next: AgentRuntime): AgentRuntime {
+    if (this.live.size > 0 || this.isBusy()) {
+      throw new Error("Provider conversations must be idle before changing models.");
+    }
+    const previous = this.runtime;
+    this.runtime = next;
+    return previous;
   }
 
   /** Tear down the client + all live sessions (called on app quit). */
   async dispose(): Promise<void> {
     for (const [id] of this.live) await this.disposeLive(id);
-    if (this.client) await this.client.stop().catch(() => undefined);
-    this.client = null;
-    this.clientStart = null;
+    await this.runtime.dispose().catch(() => undefined);
   }
 
   // --- internals -----------------------------------------------------------
@@ -194,56 +230,19 @@ export class Describer {
     this.emitProgress({ sessionId, phase, message });
   }
 
-  private async ensureClient(): Promise<CopilotClient> {
-    if (this.client) return this.client;
-    if (this.clientStart) return this.clientStart;
-    this.clientStart = (async () => {
-      const connOpts = copilotConnectionOption();
-      if (connOpts) log.info("CLI path resolved from node_modules");
-      const client = new CopilotClient(connOpts);
-      await withStartupTimeout(client.start(), "Copilot CLI (Describer)");
-      const auth = await client.getAuthStatus();
-      if (!auth.isAuthenticated) {
-        await client.stop().catch(() => undefined);
-        throw new Error(COPILOT_SIGNED_OUT_ERROR);
-      }
-      this.model = await this.pickVisionModel(client);
-      log.info("Copilot ready", auth.login ? `as ${auth.login}` : "", this.model ? `· model ${this.model}` : "");
-      this.client = client;
-      return client;
-    })();
-    try {
-      return await this.clientStart;
-    } catch (err) {
-      this.clientStart = null;
-      throw err;
-    }
-  }
-
-  /** Prefer a vision-capable, enabled model (frames need vision). */
-  private async pickVisionModel(client: CopilotClient): Promise<string | undefined> {
-    const override = process.env.SKILL_RECORDER_MODEL;
-    if (override) return override;
-    try {
-      const models = await client.listModels();
-      const vision = models.filter(
-        (m) => m.capabilities?.supports?.vision && m.policy?.state !== "disabled",
-      );
-      return vision[0]?.id;
-    } catch (err) {
-      log.warn("listModels failed; using CLI default model:", msg(err));
-      return undefined;
-    }
-  }
-
-  private async createLive(sessionId: string): Promise<LiveSession> {
+  private async createLive(
+    sessionId: string,
+    redactionContext: RedactionContext,
+  ): Promise<LiveSession> {
     const dir = sessionDir(sessionId);
     const meta = readJson<SessionMeta>(path.join(dir, "session.json"));
     if (!meta) throw new Error(`Session ${sessionId} not found or has no session.json.`);
 
     const extractor = buildExtractor(dir);
     const holder: LiveSession["holder"] = { submission: undefined };
-    const redaction: LiveSession["redaction"] = { current: null };
+    const redaction: LiveSession["redaction"] = {
+      current: requireRedactionContext(redactionContext),
+    };
 
     const tools = createDescriberTools({
       sessionDir: dir,
@@ -254,32 +253,21 @@ export class Describer {
       onSubmit: (s) => {
         holder.submission = s;
       },
-    });
+    }, this.runtime.capabilities.vision);
 
-    const client = await this.ensureClient();
-    const config = {
-      systemMessage: { mode: "append" as const, content: DESCRIBER_INSTRUCTIONS },
+    const session = await this.runtime.createSession({
+      systemInstructions: this.runtime.capabilities.vision
+        ? DESCRIBER_INSTRUCTIONS
+        : `${DESCRIBER_INSTRUCTIONS}\n\nVisual frames are unavailable for this model. Use only timeline, events, and narration evidence.`,
       tools,
-      onPermissionRequest: approveAll,
       workingDirectory: dir,
-      enableHostGitOperations: false,
-      infiniteSessions: { enabled: false },
-      ...(this.model ? { model: this.model } : {}),
-    };
-    // Always constrain the agent to our sandboxed custom tools. If the runtime
-    // cannot honor the allowlist we fail the analysis rather than silently
-    // creating an unsandboxed session — which, combined with approveAll, would
-    // auto-run the SDK's full default toolset in the user's environment.
-    const copilot = await client.createSession({
-      ...config,
-      availableTools: tools.map((t) => t.name),
     });
 
     const prior = loadPersistedAnalysis(sessionId);
     const live: LiveSession = {
       sessionId,
       sessionDir: dir,
-      copilot,
+      session,
       revision: prior?.revision ?? 0,
       feedbackLog: prior?.feedbackLog ?? [],
       holder,
@@ -296,7 +284,7 @@ export class Describer {
       if (this.live.size <= MAX_LIVE_SESSIONS) break;
       if (id === keep || this.active.has(id)) continue;
       this.live.delete(id);
-      void live.copilot.disconnect().catch(() => undefined);
+      void live.session.dispose().catch(() => undefined);
     }
   }
 
@@ -304,7 +292,7 @@ export class Describer {
     const live = this.live.get(sessionId);
     if (!live) return;
     this.live.delete(sessionId);
-    await live.copilot.disconnect().catch(() => undefined);
+    await live.session.dispose().catch(() => undefined);
   }
 
   private async runTurn(
@@ -319,15 +307,15 @@ export class Describer {
     live.holder.submission = undefined;
     this.emit(live.sessionId, "working", "Thinking…");
     try {
-      await live.copilot.sendAndWait(prompt, TURN_TIMEOUT_MS);
+      await live.session.run(prompt, { timeoutMs: TURN_TIMEOUT_MS });
     } catch (err) {
       // Don't leave the agent running past our timeout/abort — reclaim the turn.
-      await live.copilot.abort().catch(() => undefined);
-      throw new Error(`Analysis run failed: ${msg(err)}`);
+      await live.session.abort().catch(() => undefined);
+      throw new Error("Analysis failed before a validated result was produced.");
     }
     if (!live.holder.submission) {
       this.emit(live.sessionId, "working", "Asking the agent to finalize its analysis…");
-      await live.copilot.sendAndWait(NUDGE_PROMPT, TURN_TIMEOUT_MS).catch(() => undefined);
+      await live.session.run(NUDGE_PROMPT, { timeoutMs: TURN_TIMEOUT_MS }).catch(() => undefined);
     }
     const submission = live.holder.submission;
     if (!submission) throw new Error("The agent finished without submitting an analysis.");
@@ -363,25 +351,22 @@ export class Describer {
     try {
       writeFileSync(path.join(sessionDir, "analysis.json"), JSON.stringify(analysis, null, 2));
       writeFileSync(path.join(sessionDir, "analysis.md"), renderAnalysisMarkdown(analysis));
-    } catch (err) {
-      log.warn("failed to persist analysis:", msg(err));
+    } catch {
+      log.warn("failed to persist Analysis metadata.");
     }
   }
 }
 
 function buildExtractor(sessionDir: string): FrameExtractor | null {
-  const video = readJson<VideoMeta>(path.join(sessionDir, "video.json"));
+  const video = resolveSessionVideoMetadata(
+    sessionDir,
+    readJson<unknown>(path.join(sessionDir, "video.json")),
+  );
   if (!video) return null;
-  const videoPath = path.join(sessionDir, video.file);
-  const capturedFramesPath = video.framesFile
-    ? path.join(sessionDir, video.framesFile)
-    : undefined;
-  const hasVideo = existsSync(videoPath);
-  const hasCapturedFrames = Boolean(capturedFramesPath && existsSync(capturedFramesPath));
-  if (!hasVideo && !hasCapturedFrames) return null;
   return new FrameExtractor({
-    ...(hasVideo ? { videoPath } : {}),
-    ...(hasCapturedFrames ? { capturedFramesPath } : {}),
+    ...(video.videoPath ? { videoPath: video.videoPath } : {}),
+    ...(video.capturedFramesPath ? { capturedFramesPath: video.capturedFramesPath } : {}),
+    capturedFramesSessionDir: sessionDir,
     capturedFramesExpected: video.framesVersion === CAPTURED_FRAME_MANIFEST_VERSION,
     framesDir: path.join(sessionDir, "frames"),
     anchorEpochMs: video.startEpoch,

@@ -11,11 +11,11 @@ import { z } from "zod";
  */
 export const ValueSchema = z.object({
   /** Token key referenced in step/body text as `{{id}}`; normalized to `[a-z0-9_]`. */
-  id: z.string().transform(slugifyValueId),
+  id: z.string().max(256).transform(slugifyValueId),
   /** Human label shown on the editable pill, e.g. "Blog Backlog v2 URL". */
-  name: z.string().default(""),
+  name: z.string().max(512).default(""),
   /** The fixed literal substituted in for the token (the URL / path / constant). */
-  value: z.string().default(""),
+  value: z.string().max(16_384).default(""),
 });
 export type Value = z.infer<typeof ValueSchema>;
 
