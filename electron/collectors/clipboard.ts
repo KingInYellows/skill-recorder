@@ -89,8 +89,8 @@ export class ClipboardCollector implements Collector {
         hash: s.hash,
         ...(s.textPreview ? { textPreview: s.textPreview } : {}),
       });
-    } catch (err) {
-      this.ctx.log.warn("clipboard read failed:", err instanceof Error ? err.message : err);
+    } catch {
+      this.ctx.log.warn("clipboard read failed; diagnostic details were withheld");
     }
   }
 }

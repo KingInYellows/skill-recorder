@@ -1,6 +1,13 @@
 import { execFile, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { copyFile, unlink } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -17,6 +24,19 @@ import { createLogger } from "../logger";
 const log = createLogger("Frames");
 const require = createRequire(import.meta.url);
 const execFileAsync = promisify(execFile);
+export const LEGACY_FFMPEG_TIMEOUT_MS = 45_000;
+
+export function legacyFfmpegExecOptions(maxBuffer: number): {
+  maxBuffer: number;
+  timeout: number;
+  killSignal: "SIGKILL";
+} {
+  return { maxBuffer, timeout: LEGACY_FFMPEG_TIMEOUT_MS, killSignal: "SIGKILL" };
+}
+
+export async function cleanupLegacyFrameOutputs(files: readonly string[]): Promise<void> {
+  await Promise.all(files.map((file) => unlink(file).catch(() => undefined)));
+}
 
 type Sharp = (typeof import("sharp"))["default"];
 let sharpMod: Sharp | null | undefined;
@@ -24,8 +44,8 @@ function sharp(): Sharp | null {
   if (sharpMod === undefined) {
     try {
       sharpMod = require("sharp") as Sharp;
-    } catch (err) {
-      log.warn("sharp unavailable; frame crops and perceptual dedupe disabled:", message(err));
+    } catch {
+      log.warn("sharp is unavailable; frame crops and perceptual dedupe are disabled.");
       sharpMod = null;
     }
   }
@@ -41,6 +61,8 @@ export interface ExtractorOptions {
   videoPath?: string;
   /** Absolute path to the versioned source-frame manifest. */
   capturedFramesPath?: string;
+  /** Canonical session boundary that must contain the manifest and source frames. */
+  capturedFramesSessionDir?: string;
   /** Suppress the system-FFmpeg legacy path for current recordings with no snapshots. */
   capturedFramesExpected?: boolean;
   framesDir: string;
@@ -159,7 +181,10 @@ export class FrameExtractor {
     this.usesCapturedFramePipeline =
       opts.capturedFramesExpected === true ||
       Boolean(opts.capturedFramesPath && existsSync(opts.capturedFramesPath));
-    this.sourceFrames = loadSourceFrames(opts.capturedFramesPath);
+    this.sourceFrames = loadSourceFrames(
+      opts.capturedFramesPath,
+      opts.capturedFramesSessionDir,
+    );
     if (existsSync(this.manifestPath)) {
       this.frames = loadRetainedFrames(this.manifestPath);
     }
@@ -205,8 +230,8 @@ export class FrameExtractor {
               ? null
               : await this.extractLegacySingle(offsetSec, source, event.reason);
         if (record) added.push(record);
-      } catch (err) {
-        log.warn(`frame extraction at ${offsetSec.toFixed(2)}s failed:`, message(err));
+      } catch {
+        log.warn(`frame extraction at ${offsetSec.toFixed(2)}s failed.`);
       }
     }
     this.persist();
@@ -246,8 +271,8 @@ export class FrameExtractor {
           req.reason ?? "probe:window",
         );
         if (record) added.push(record);
-      } catch (err) {
-        log.warn("probe frame failed:", message(err));
+      } catch {
+        log.warn("probe frame extraction failed.");
       }
     }
     this.persist();
@@ -283,8 +308,8 @@ export class FrameExtractor {
       const record = await this.keepOrDrop(file, offsetSec, source, reason);
       seenCapturedFiles?.add(captured.file);
       return record;
-    } catch (err) {
-      log.warn("captured frame copy failed:", message(err));
+    } catch {
+      log.warn("captured frame copy failed.");
       return null;
     }
   }
@@ -355,10 +380,18 @@ export class FrameExtractor {
           "-q:v", "3",
           pattern,
         ],
-        { maxBuffer: 32 * 1024 * 1024 },
+        legacyFfmpegExecOptions(32 * 1024 * 1024),
       );
-    } catch (err) {
-      log.warn("legacy probe window failed:", message(err));
+    } catch {
+      await cleanupLegacyFrameOutputs(
+        Array.from({ length: cap }, (_, offset) =>
+          path.join(
+            this.opts.framesDir,
+            `probe_${stamp}_${String(offset + 1).padStart(4, "0")}.jpg`,
+          ),
+        ),
+      );
+      log.warn("legacy probe window extraction failed.");
       return [];
     }
 
@@ -402,10 +435,11 @@ export class FrameExtractor {
           "-q:v", "3",
           "-y", file,
         ],
-        { maxBuffer: 16 * 1024 * 1024 },
+        legacyFfmpegExecOptions(16 * 1024 * 1024),
       );
-    } catch (err) {
-      log.warn(`legacy frame at ${offsetSec.toFixed(2)}s failed:`, message(err));
+    } catch {
+      await cleanupLegacyFrameOutputs([file]);
+      log.warn(`legacy frame extraction at ${offsetSec.toFixed(2)}s failed.`);
       return null;
     }
     if (!existsSync(file)) return null;
@@ -457,16 +491,20 @@ export class FrameExtractor {
   private persist(): void {
     try {
       writeFileSync(this.manifestPath, JSON.stringify(this.manifest, null, 2));
-    } catch (err) {
-      log.warn("failed to persist frames.json:", message(err));
+    } catch {
+      log.warn("failed to persist the retained-frame manifest.");
     }
   }
 }
 
-function loadSourceFrames(manifestPath?: string): SourceFrame[] {
+function loadSourceFrames(manifestPath?: string, sessionDir?: string): SourceFrame[] {
   if (!manifestPath || !existsSync(manifestPath)) return [];
   try {
-    const manifest: unknown = JSON.parse(readFileSync(manifestPath, "utf8"));
+    const sessionRoot = sessionDir ?? path.dirname(manifestPath);
+    const containedManifestPath = resolveContainedExistingFile(sessionRoot, manifestPath);
+    if (!containedManifestPath) throw new Error("Captured-frame manifest escaped its session.");
+
+    const manifest: unknown = JSON.parse(readFileSync(containedManifestPath, "utf8"));
     if (
       !isRecord(manifest) ||
       manifest.version !== CAPTURED_FRAME_MANIFEST_VERSION ||
@@ -476,19 +514,18 @@ function loadSourceFrames(manifestPath?: string): SourceFrame[] {
       throw new Error("Unsupported captured-frame manifest.");
     }
 
-    const root = path.dirname(manifestPath);
     const frames: SourceFrame[] = [];
     for (const candidate of manifest.frames) {
       if (!isCapturedVideoFrame(candidate)) continue;
-      const absolutePath = resolvePortableRelativePath(root, candidate.file);
-      if (!absolutePath || !existsSync(absolutePath)) continue;
+      const absolutePath = resolveCapturedSourceFramePath(sessionRoot, candidate.file);
+      if (!absolutePath) continue;
       frames.push({ ...candidate, absolutePath });
     }
     const ignored = manifest.frames.length - frames.length;
     if (ignored > 0) log.warn(`ignored ${ignored} invalid or missing captured frame(s)`);
     return frames.sort((a, b) => a.tMs - b.tMs);
-  } catch (err) {
-    log.warn("unreadable captured-frame manifest:", message(err));
+  } catch {
+    log.warn("the captured-frame manifest is unreadable.");
     return [];
   }
 }
@@ -511,22 +548,232 @@ function loadRetainedFrames(manifestPath: string): FrameRecord[] {
       log.warn(`ignored ${manifest.length - frames.length} invalid retained frame record(s)`);
     }
     return frames;
-  } catch (err) {
-    log.warn("unreadable retained-frame manifest:", message(err));
+  } catch {
+    log.warn("the retained-frame manifest is unreadable.");
     return [];
   }
 }
 
-function resolvePortableRelativePath(root: string, file: string): string | null {
-  if (path.win32.isAbsolute(file) || path.posix.isAbsolute(file)) return null;
-  const segments = file.split(/[\\/]+/).filter((segment) => segment && segment !== ".");
-  if (segments.length === 0 || segments.includes("..")) return null;
-  const absolute = path.resolve(root, ...segments);
-  const relative = path.relative(root, absolute);
-  if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+const CAPTURED_SOURCE_FRAMES_DIR = "video-frames";
+const MAX_PORTABLE_PATH_LENGTH = 4_096;
+const WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+
+export interface ResolvedSessionVideoMetadata {
+  videoPath?: string;
+  capturedFramesPath?: string;
+  startEpoch: number;
+  durationMs: number;
+  framesVersion?: number;
+}
+
+/**
+ * Validate the path-bearing subset of `video.json` and resolve only existing,
+ * regular files whose real paths remain inside the recording session.
+ */
+export function resolveSessionVideoMetadata(
+  sessionRoot: string,
+  value: unknown,
+): ResolvedSessionVideoMetadata | null {
+  if (
+    !isRecord(value) ||
+    typeof value.file !== "string" ||
+    !finiteNumber(value.startEpoch) ||
+    !finiteNumber(value.durationMs) ||
+    value.durationMs < 0 ||
+    (value.framesFile !== undefined && typeof value.framesFile !== "string") ||
+    (value.framesVersion !== undefined &&
+      (!finiteNumber(value.framesVersion) || !Number.isInteger(value.framesVersion)))
+  ) {
     return null;
   }
-  return absolute;
+
+  const videoCandidate = resolvePortableRelativeCandidate(sessionRoot, value.file);
+  const manifestCandidate =
+    typeof value.framesFile === "string"
+      ? resolvePortableRelativeCandidate(sessionRoot, value.framesFile)
+      : undefined;
+  if (!videoCandidate || (value.framesFile !== undefined && !manifestCandidate)) return null;
+
+  const videoPath = existsSync(videoCandidate)
+    ? resolveContainedExistingFile(sessionRoot, videoCandidate)
+    : null;
+  const capturedFramesPath =
+    manifestCandidate && existsSync(manifestCandidate)
+      ? resolveContainedExistingFile(sessionRoot, manifestCandidate)
+      : null;
+
+  // An existing path that resolves outside the canonical session is tampering,
+  // not an ordinary missing optional artifact. Reject the metadata as a unit.
+  if (
+    (existsSync(videoCandidate) && !videoPath) ||
+    (manifestCandidate && existsSync(manifestCandidate) && !capturedFramesPath)
+  ) {
+    return null;
+  }
+  if (!videoPath && !capturedFramesPath) return null;
+
+  return {
+    ...(videoPath ? { videoPath } : {}),
+    ...(capturedFramesPath ? { capturedFramesPath } : {}),
+    startEpoch: value.startEpoch,
+    durationMs: value.durationMs,
+    ...(typeof value.framesVersion === "number" ? { framesVersion: value.framesVersion } : {}),
+  };
+}
+
+function resolvePortableRelativeCandidate(root: string, file: unknown): string | null {
+  if (
+    typeof file !== "string" ||
+    file.length === 0 ||
+    file.length > MAX_PORTABLE_PATH_LENGTH ||
+    path.win32.isAbsolute(file) ||
+    path.posix.isAbsolute(file)
+  ) {
+    return null;
+  }
+  const segments = file.split(/[\\/]/);
+  if (
+    segments.some(
+      (segment) =>
+        segment.length === 0 ||
+        segment.length > 255 ||
+        segment === "." ||
+        segment === ".." ||
+        /[<>:"|?*\u0000-\u001f]/.test(segment) ||
+        /[. ]$/.test(segment) ||
+        WINDOWS_RESERVED_NAME.test(segment),
+    )
+  ) {
+    return null;
+  }
+  const absoluteRoot = path.resolve(root);
+  const candidate = path.resolve(absoluteRoot, ...segments);
+  return isInside(absoluteRoot, candidate) ? candidate : null;
+}
+
+function resolveContainedExistingFile(rootInput: string, candidateInput: string): string | null {
+  const root = path.resolve(rootInput);
+  const candidate = path.resolve(candidateInput);
+  if (
+    !isInside(root, candidate) ||
+    !existsSync(root) ||
+    !existsSync(candidate) ||
+    hasRedirectedComponent(root, candidate)
+  ) {
+    return null;
+  }
+  try {
+    const realRoot = realpathSync.native(root);
+    const realCandidate = realpathSync.native(candidate);
+    return isInside(realRoot, realCandidate) && statSync(realCandidate).isFile()
+      ? realCandidate
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveCapturedSourceFramePath(sessionRootInput: string, file: unknown): string | null {
+  const sessionRoot = path.resolve(sessionRootInput);
+  const sourceRoot = path.join(sessionRoot, CAPTURED_SOURCE_FRAMES_DIR);
+  const candidate = resolvePortableRelativeCandidate(sessionRoot, file);
+  if (
+    !candidate ||
+    !isInside(sourceRoot, candidate) ||
+    !existsSync(sourceRoot) ||
+    hasRedirectedComponent(sessionRoot, candidate)
+  ) {
+    return null;
+  }
+  try {
+    const realSessionRoot = realpathSync.native(sessionRoot);
+    const realSourceRoot = realpathSync.native(sourceRoot);
+    const realCandidate = realpathSync.native(candidate);
+    const expectedSourceRoot = path.join(realSessionRoot, CAPTURED_SOURCE_FRAMES_DIR);
+    return isInside(realSessionRoot, realSourceRoot) &&
+      isInside(expectedSourceRoot, realSourceRoot) &&
+      isInside(realSourceRoot, expectedSourceRoot) &&
+      isInside(realSourceRoot, realCandidate) &&
+      statSync(realCandidate).isFile()
+      ? realCandidate
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function hasRedirectedComponent(root: string, candidate: string): boolean {
+  if (!isInside(root, candidate)) return true;
+  try {
+    let current = root;
+    if (lstatSync(current).isSymbolicLink()) return true;
+    const relative = path.relative(root, candidate);
+    for (const segment of relative.split(path.sep).filter(Boolean)) {
+      current = path.join(current, segment);
+      if (lstatSync(current).isSymbolicLink()) return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function isInside(root: string, candidate: string): boolean {
+  const relative = path.relative(root, candidate);
+  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+/**
+ * Resolve a retained-frame filename for reading. Retained records are filenames,
+ * not paths; a real-path check additionally prevents a symlink/junction inside
+ * `frames/` from redirecting provider-bound image bytes elsewhere.
+ */
+export function resolveRetainedFramePath(
+  rootInput: string,
+  file: unknown,
+  sessionRootInput = path.dirname(rootInput),
+): string | null {
+  if (
+    typeof file !== "string" ||
+    file.length === 0 ||
+    file.length > 255 ||
+    !/^[A-Za-z0-9][A-Za-z0-9._-]*\.(?:jpe?g)$/i.test(file)
+  ) {
+    return null;
+  }
+  const root = path.resolve(rootInput);
+  const sessionRoot = path.resolve(sessionRootInput);
+  const candidate = path.resolve(root, file);
+  if (
+    !isInside(sessionRoot, root) ||
+    !isInside(root, candidate) ||
+    !existsSync(candidate) ||
+    !existsSync(root) ||
+    hasRedirectedComponent(sessionRoot, candidate)
+  ) {
+    return null;
+  }
+  try {
+    const realSessionRoot = realpathSync.native(sessionRoot);
+    const realRoot = realpathSync.native(root);
+    const realCandidate = realpathSync.native(candidate);
+    return isInside(realSessionRoot, realRoot) &&
+      isInside(realRoot, realCandidate) &&
+      statSync(realCandidate).isFile()
+      ? realCandidate
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function isRetainedFrameFile(file: unknown): file is string {
+  return (
+    typeof file === "string" &&
+    file.length > 0 &&
+    file.length <= 255 &&
+    /^[A-Za-z0-9][A-Za-z0-9._-]*\.(?:jpe?g)$/i.test(file)
+  );
 }
 
 function isCapturedVideoFrame(value: unknown): value is CapturedVideoFrame {
@@ -544,7 +791,7 @@ function isCapturedVideoFrame(value: unknown): value is CapturedVideoFrame {
 function isFrameRecord(value: unknown): value is FrameRecord {
   return (
     isRecord(value) &&
-    typeof value.file === "string" &&
+    isRetainedFrameFile(value.file) &&
     finiteNumber(value.tMs) &&
     finiteNumber(value.offsetSec) &&
     (value.source === "event" || value.source === "scene" || value.source === "probe") &&
@@ -620,8 +867,4 @@ function hamming(a: string, b: string): number {
     }
   }
   return distance;
-}
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

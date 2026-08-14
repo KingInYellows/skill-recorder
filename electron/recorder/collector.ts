@@ -50,8 +50,8 @@ export class CollectorHost {
       try {
         await collector.start(ctx);
         this.active.push(collector);
-      } catch (err) {
-        this.log.error(`"${collector.name}" failed to start:`, err);
+      } catch {
+        this.log.error("a collector failed to start; diagnostic details were withheld");
       }
     }
   }
@@ -63,8 +63,8 @@ export class CollectorHost {
       collectors.map(async (collector) => {
         try {
           await collector.stop();
-        } catch (err) {
-          this.log.error(`"${collector.name}" failed to stop:`, err);
+        } catch {
+          this.log.error("a collector failed to stop; diagnostic details were withheld");
         }
       }),
     );

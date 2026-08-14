@@ -31,6 +31,13 @@ import { EventBus } from "./event-bus";
 import { SessionStore } from "./session-store";
 
 const log = createLogger("Recorder");
+const MICROPHONE_START_ERROR = "Microphone capture could not be started.";
+const MICROPHONE_STOP_ERROR = "Microphone capture could not be stopped.";
+const RECORDING_START_ERROR = "The recording could not be started.";
+const RECORDING_FINALIZE_ERROR =
+  "Recording stopped, but finalizing its files failed.";
+const RECORDING_DISCARD_ERROR =
+  "Recording stopped, but its files could not be discarded.";
 
 function makeSessionId(d = new Date()): string {
   const pad = (n: number) => String(n).padStart(2, "0");
@@ -108,7 +115,7 @@ export class RecorderController {
   private lastFinish: RecorderStatus["lastFinish"] = null;
   private shuttingDown = false;
   private operations: Promise<void> = Promise.resolve();
-  private readonly processing = new Set<Promise<void>>();
+  private readonly processing = new Map<string, Promise<void>>();
   private lastCompleted: { id: string; dir: string } | null = null;
   private lastProcessed = false;
 
@@ -219,11 +226,14 @@ export class RecorderController {
       this.emit();
       try {
         await this.audio.disable();
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        this.microphone = { state: "error", error: message, activeDevice: null };
+      } catch {
+        this.microphone = {
+          state: "error",
+          error: MICROPHONE_STOP_ERROR,
+          activeDevice: null,
+        };
         this.emit();
-        return { ok: false, state: "error", error: message };
+        return { ok: false, state: "error", error: MICROPHONE_STOP_ERROR };
       }
 
       this.microphone = { state: "starting", error: null, activeDevice: null };
@@ -237,11 +247,14 @@ export class RecorderController {
         };
         this.emit();
         return { ok: true, state: "on" };
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        this.microphone = { state: "error", error: message, activeDevice: null };
+      } catch {
+        this.microphone = {
+          state: "error",
+          error: MICROPHONE_START_ERROR,
+          activeDevice: null,
+        };
         this.emit();
-        return { ok: false, state: "error", error: message };
+        return { ok: false, state: "error", error: MICROPHONE_START_ERROR };
       }
     });
   }
@@ -275,7 +288,12 @@ export class RecorderController {
 
   /** Resolves when every saved session still being post-processed has finished. */
   whenProcessed(): Promise<void> {
-    return Promise.all([...this.processing]).then(() => undefined);
+    return Promise.all([...this.processing.values()]).then(() => undefined);
+  }
+
+  /** True while background processing can still write this session's files. */
+  isPostProcessing(sessionId: string): boolean {
+    return this.processing.has(sessionId);
   }
 
   /** Reject new recordings while the app drains capture and post-processing. */
@@ -310,13 +328,10 @@ export class RecorderController {
         appVersion: app.getVersion(),
       };
       store = new SessionStore(meta);
-    } catch (error) {
+    } catch {
       this.transition = "none";
       this.emit();
-      return {
-        ok: false,
-        error: error instanceof Error ? error.message : String(error),
-      };
+      return { ok: false, error: RECORDING_START_ERROR };
     }
 
     this.store = store;
@@ -326,7 +341,7 @@ export class RecorderController {
       source: "recorder",
       payload: { platform: store.meta.platform },
     });
-    log.info("Recording started:", store.meta.id, "->", store.dir);
+    log.info("Recording started:", store.meta.id);
     this.emit();
 
     try {
@@ -343,8 +358,8 @@ export class RecorderController {
             options?.screenSourceId,
             options?.screenDisplayId,
           );
-        } catch (error) {
-          log.warn("video start failed:", error instanceof Error ? error.message : error);
+        } catch {
+          log.warn("video start failed; diagnostic details were withheld");
           this.video = null;
         }
       }
@@ -355,11 +370,14 @@ export class RecorderController {
         this.audio = this.deps.createAudioRecorder((event) => this.onAudioCaptureEnded(event));
         try {
           await this.audio.start(store.dir, store.meta.startedAt, this.narrationLanguage);
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          log.warn("microphone initialization failed:", message);
+        } catch {
+          log.warn("microphone initialization failed; diagnostic details were withheld");
           this.audio = null;
-          this.microphone = { state: "error", error: message, activeDevice: null };
+          this.microphone = {
+            state: "error",
+            error: "Microphone capture could not be initialized for this recording.",
+            activeDevice: null,
+          };
         }
       }
 
@@ -369,13 +387,12 @@ export class RecorderController {
           options.microphoneDeviceId ?? SYSTEM_DEFAULT_MICROPHONE_ID,
         );
       }
-    } catch (error) {
+    } catch {
       // Startup failed after the store was attached; roll back to idle instead of
       // wedging the machine in "starting" (which would reject every later start()).
-      const message = error instanceof Error ? error.message : String(error);
-      log.warn("recording startup failed:", message);
+      log.warn("recording startup failed; diagnostic details were withheld");
       await this.rollbackFailedStart(store);
-      return { ok: false, error: message };
+      return { ok: false, error: RECORDING_START_ERROR };
     }
 
     this.transition = "none";
@@ -391,33 +408,30 @@ export class RecorderController {
   private async rollbackFailedStart(store: SessionStore): Promise<void> {
     try {
       await this.host.stopAll();
-    } catch (error) {
-      log.warn("collector rollback failed:", error instanceof Error ? error.message : error);
+    } catch {
+      log.warn("collector rollback failed; diagnostic details were withheld");
     }
     if (this.video) {
       try {
         await this.video.stop();
-      } catch (error) {
-        log.warn("video rollback failed:", error instanceof Error ? error.message : error);
+      } catch {
+        log.warn("video rollback failed; diagnostic details were withheld");
       }
       this.video = null;
     }
     if (this.audio) {
       try {
         await this.audio.disable();
-      } catch (error) {
-        log.warn("microphone rollback failed:", error instanceof Error ? error.message : error);
+      } catch {
+        log.warn("microphone rollback failed; diagnostic details were withheld");
       }
       this.audio = null;
     }
     this.bus.detach();
     try {
       store.finalize(Date.now());
-    } catch (error) {
-      log.warn(
-        "session cleanup after failed start failed:",
-        error instanceof Error ? error.message : error,
-      );
+    } catch {
+      log.warn("session cleanup after failed start failed; diagnostic details were withheld");
       store.dispose();
     }
     this.store = null;
@@ -451,11 +465,14 @@ export class RecorderController {
         };
         this.emit();
         return { ok: true, state: "on" };
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        this.microphone = { state: "error", error: message, activeDevice: null };
+      } catch {
+        this.microphone = {
+          state: "error",
+          error: MICROPHONE_START_ERROR,
+          activeDevice: null,
+        };
         this.emit();
-        return { ok: false, state: "error", error: message };
+        return { ok: false, state: "error", error: MICROPHONE_START_ERROR };
       }
     }
 
@@ -477,11 +494,14 @@ export class RecorderController {
       this.microphone = { state: "off", error: null, activeDevice: null };
       this.emit();
       return { ok: true, state: "off" };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      this.microphone = { state: "error", error: message, activeDevice: null };
+    } catch {
+      this.microphone = {
+        state: "error",
+        error: MICROPHONE_STOP_ERROR,
+        activeDevice: null,
+      };
       this.emit();
-      return { ok: false, state: "error", error: message };
+      return { ok: false, state: "error", error: MICROPHONE_STOP_ERROR };
     }
   }
 
@@ -503,14 +523,14 @@ export class RecorderController {
     // video so the mic-off boundary is anchored as close as possible to the click.
     try {
       await this.host.stopAll();
-    } catch (error) {
-      log.warn("collector stop failed:", error instanceof Error ? error.message : error);
+    } catch {
+      log.warn("collector stop failed; diagnostic details were withheld");
     }
     if (this.audio) {
       try {
         await this.audio.disable();
-      } catch (error) {
-        log.warn("microphone stop failed:", error instanceof Error ? error.message : error);
+      } catch {
+        log.warn("microphone stop failed; diagnostic details were withheld");
       }
     }
 
@@ -519,8 +539,8 @@ export class RecorderController {
       try {
         const result = await this.video.stop();
         videoStartEpoch = readStartEpoch(result);
-      } catch (error) {
-        log.warn("video stop failed:", error instanceof Error ? error.message : error);
+      } catch {
+        log.warn("video stop failed; diagnostic details were withheld");
       }
       this.video = null;
     }
@@ -528,8 +548,8 @@ export class RecorderController {
     if (this.audio) {
       try {
         await this.audio.finish(videoStartEpoch);
-      } catch (error) {
-        log.warn("microphone finalization failed:", error instanceof Error ? error.message : error);
+      } catch {
+        log.warn("microphone finalization failed; diagnostic details were withheld");
       }
       this.audio = null;
     }
@@ -539,13 +559,13 @@ export class RecorderController {
     // A finalize failure (disk full, session dir removed) must not wedge the state
     // machine in "stopping": capture it, release the stream, and fall through to a
     // clean idle state below so the recorder can start again.
-    let finalizeError: string | null = null;
+    let finalizeFailed = false;
     try {
       store.finalize(Date.now());
       await store.whenClosed();
-    } catch (error) {
-      finalizeError = error instanceof Error ? error.message : String(error);
-      log.warn("session finalization failed:", finalizeError);
+    } catch {
+      finalizeFailed = true;
+      log.warn("session finalization failed; diagnostic details were withheld");
       store.dispose();
     }
     this.microphone = { state: "off", error: null, activeDevice: null };
@@ -556,20 +576,19 @@ export class RecorderController {
           throw new Error("Session deletion is not configured.");
         }
         await this.deps.deleteSession(store.meta.id);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+      } catch {
         this.store = null;
         this.lastCompleted = { id: store.meta.id, dir: store.dir };
         this.lastProcessed = false;
         this.lastFinish = { sessionId: store.meta.id, outcome: "saved" };
         this.transition = "none";
         this.emit();
-        this.schedulePostProcess(store.dir);
-        log.warn("discard cleanup failed:", message);
+        this.schedulePostProcess(store.meta.id, store.dir);
+        log.warn("discard cleanup failed; diagnostic details were withheld");
         return {
           ok: false,
           sessionId: store.meta.id,
-          error: `Recording stopped, but its files could not be discarded: ${message}`,
+          error: RECORDING_DISCARD_ERROR,
         };
       }
 
@@ -589,21 +608,23 @@ export class RecorderController {
     log.info("Recording stopped:", store.meta.id, `(${store.eventCount} events)`);
     this.emit();
     // Frames + correlation run in the background so the UI returns promptly.
-    this.schedulePostProcess(store.dir);
-    if (finalizeError) {
+    this.schedulePostProcess(store.meta.id, store.dir);
+    if (finalizeFailed) {
       return {
         ok: false,
         sessionId: store.meta.id,
-        error: `Recording stopped, but finalizing its files failed: ${finalizeError}`,
+        error: RECORDING_FINALIZE_ERROR,
       };
     }
-    return { ok: true, sessionId: store.meta.id, sessionDir: store.dir };
+    return { ok: true, sessionId: store.meta.id };
   }
 
-  private schedulePostProcess(dir: string): void {
+  private schedulePostProcess(sessionId: string, dir: string): void {
     const processing = this.runPostProcess(dir, Promise.resolve());
-    this.processing.add(processing);
-    void processing.finally(() => this.processing.delete(processing));
+    this.processing.set(sessionId, processing);
+    void processing.finally(() => {
+      if (this.processing.get(sessionId) === processing) this.processing.delete(sessionId);
+    });
   }
 
   private async runPostProcess(dir: string, closed: Promise<void>): Promise<void> {
@@ -615,8 +636,8 @@ export class RecorderController {
     try {
       await closed;
       await this.deps.postProcess(dir);
-    } catch (error) {
-      log.warn("post-processing failed:", error instanceof Error ? error.message : error);
+    } catch {
+      log.warn("post-processing failed; diagnostic details were withheld");
     } finally {
       if (this.lastCompleted?.dir === dir) this.lastProcessed = true;
       this.emit();
@@ -628,9 +649,9 @@ export class RecorderController {
     for (const listener of this.listeners) listener(status);
   }
 
-  private onAudioCaptureEnded(event: AudioCaptureEnded): void {
+  private onAudioCaptureEnded(_event: AudioCaptureEnded): void {
     if (!this.store || this.transition !== "none") return;
-    const error = event.error ?? "The microphone stopped unexpectedly.";
+    const error = "The microphone stopped unexpectedly.";
     this.microphone = { state: "error", error, activeDevice: null };
     this.emit();
   }

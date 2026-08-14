@@ -4,6 +4,7 @@ import path from "node:path";
 import {
   CopilotClient,
   RuntimeConnection,
+  type CopilotClientOptions,
   type GetAuthStatusResponse,
   type ModelInfo,
   type SessionConfig,
@@ -15,6 +16,7 @@ import { fromJSONSchema, type ZodType } from "zod";
 import { COPILOT_SIGNED_OUT_ERROR } from "../../common/ipc";
 import { resolveCopilotCliPath } from "../copilot-cli-path";
 import { createLogger } from "../logger";
+import { installCopilotStderrFilter } from "./copilot-stderr-filter";
 import { AgentRuntimeError, isAbortLike, isAgentRuntimeError } from "./errors";
 import type {
   AgentConnectionStatus,
@@ -92,14 +94,22 @@ function normalizeTimeout(value: number | undefined, fallback: number): number {
     : fallback;
 }
 
-function defaultClientFactory(): CopilotClientPort {
+export function defaultClientFactory(
+  createClient: (options: CopilotClientOptions) => CopilotClientPort =
+    (options) => new CopilotClient(options),
+  installStderrFilter: () => void = installCopilotStderrFilter,
+): CopilotClientPort {
+  // Install the stderr boundary before construction: SDK 1.0.7 registers the
+  // spawned CLI stderr forwarding path while the client starts.
+  installStderrFilter();
   const configuredHome = process.env.COPILOT_HOME?.trim();
   const cliPath = resolveCopilotCliPath();
-  return new CopilotClient({
+  return createClient({
     ...(cliPath ? { connection: RuntimeConnection.forStdio({ path: cliPath }) } : {}),
     // Empty mode removes the CLI's ambient host/tool surface. The explicit
     // default path preserves the user's existing Copilot authentication state.
     mode: "empty",
+    logLevel: "none",
     baseDirectory: configuredHome || path.join(homedir(), ".copilot"),
   });
 }
@@ -977,7 +987,7 @@ export class CopilotAgentRuntime implements AgentRuntime {
         this.client = client;
         this.connectionStatus = status;
         if (resolveCopilotCliPath()) this.log.info("CLI path resolved from node_modules");
-        this.log.info("Copilot ready", status.login ? `as ${status.login}` : "");
+        this.log.info("Copilot ready");
         return status;
       } catch (error) {
         attemptController.abort();

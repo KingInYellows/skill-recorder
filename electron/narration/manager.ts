@@ -33,10 +33,6 @@ import {
 
 const log = createLogger("Narration");
 
-function message(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
-
 function readJson<T>(file: string): T {
   return JSON.parse(readFileSync(file, "utf8")) as T;
 }
@@ -138,8 +134,8 @@ export class NarrationManager {
       try {
         await this.loadModel(true, null);
         return { ok: true, outcome: "ready" } satisfies NarrationActionResult;
-      } catch (err) {
-        const error = message(err);
+      } catch {
+        const error = "The narration model could not be prepared.";
         this.update({
           model: isNarrationModelCached() ? "ready" : "error",
           phase: "idle",
@@ -189,10 +185,7 @@ export class NarrationManager {
     }
     const result = await this.transcribeSessionWithDownload(sessionId, true);
     if (!result.ok) {
-      log.warn(
-        `pre-analysis transcription failed for ${sessionId}:`,
-        result.error ?? result.outcome,
-      );
+      log.warn("pre-analysis transcription failed for a session");
     }
     return result;
   }
@@ -203,7 +196,7 @@ export class NarrationManager {
     if (!isValidSessionId(id)) return;
     const result = await this.transcribeSessionWithDownload(id, false);
     if (!result.ok && result.outcome !== "model-missing") {
-      log.warn("cached narration transcription failed:", result.error);
+      log.warn("cached narration transcription failed; diagnostic details were withheld");
     }
   }
 
@@ -252,8 +245,8 @@ export class NarrationManager {
       const audioMetadata = readJson<unknown>(audioJson);
       audioSources = readAudioSources(audioMetadata);
       narrationLanguage = readAudioNarrationLanguage(audioMetadata);
-    } catch (err) {
-      return { ok: false, error: `Could not read narration metadata: ${message(err)}` };
+    } catch {
+      return { ok: false, error: "Saved narration metadata could not be read." };
     }
 
     if (audioSources.length === 0) {
@@ -265,8 +258,8 @@ export class NarrationManager {
         ...source,
         audioPath: resolveSessionFile(dir, source.file),
       }));
-    } catch (err) {
-      return { ok: false, error: message(err) };
+    } catch {
+      return { ok: false, error: "Saved narration metadata is invalid." };
     }
     if (sourceFiles.some((source) => !existsSync(source.audioPath))) {
       return { ok: false, error: "One or more saved narration segments are missing." };
@@ -311,7 +304,7 @@ export class NarrationManager {
       }
       transcript.segments.sort((a, b) => a.atMs - b.atMs);
       await writeTranscript(narrationFile, transcript);
-      log.info(`transcribed ${sessionId}: ${transcript.segments.length} segment(s)`);
+      log.info(`transcribed ${transcript.segments.length} narration segment(s)`);
       this.update({
         model: "ready",
         phase: "idle",
@@ -322,8 +315,8 @@ export class NarrationManager {
         ok: true,
         outcome: transcript.segments.length > 0 ? "transcribed" : "no-speech",
       };
-    } catch (err) {
-      const error = message(err);
+    } catch {
+      const error = "Narration transcription could not be completed.";
       const modelReady = isNarrationModelCached();
       this.update({
         model: modelReady ? "ready" : allowDownload ? "error" : "missing",
@@ -331,7 +324,7 @@ export class NarrationManager {
         activeSessionId: sessionId,
         error,
       });
-      log.warn(`transcription failed for ${sessionId}:`, error);
+      log.warn("transcription failed for a session; diagnostic details were withheld");
       return { ok: false, error };
     }
   }
@@ -377,8 +370,8 @@ export class NarrationManager {
   private async cleanupLegacyModel(): Promise<void> {
     try {
       await removeLegacyNarrationModelCache();
-    } catch (error) {
-      log.warn("could not remove the superseded English narration model:", message(error));
+    } catch {
+      log.warn("could not remove the superseded English narration model");
     }
   }
 

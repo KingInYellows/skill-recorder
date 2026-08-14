@@ -5,12 +5,22 @@ import path from "node:path";
 import test from "node:test";
 
 import {
+  disableTransformersLogging,
   isNarrationModelCachedAt,
   LEGACY_NARRATION_MODEL_ID,
   NARRATION_MODEL_FILES,
   NARRATION_MODEL_ID,
   removeLegacyNarrationModelCache,
 } from "./whisper";
+
+test("Transformers logging is disabled before narration model work", () => {
+  const transformers = {
+    env: { logLevel: 30 },
+    LogLevel: { NONE: 50 },
+  };
+  assert.equal(disableTransformersLogging(transformers), transformers);
+  assert.equal(transformers.env.logLevel, transformers.LogLevel.NONE);
+});
 
 async function seedModel(cacheDir: string, modelId: string): Promise<string> {
   const modelDir = path.join(cacheDir, ...modelId.split("/"));

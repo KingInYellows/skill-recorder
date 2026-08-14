@@ -124,15 +124,15 @@ export class VideoRecorder {
           height: Math.round(frame.height),
         });
       })
-      .catch((err) => {
-        log.warn("failed to persist captured frame:", err instanceof Error ? err.message : err);
+      .catch(() => {
+        log.warn("failed to persist a captured frame");
       });
     this.frameWrites.add(pending);
     void pending.finally(() => this.frameWrites.delete(pending));
   };
 
   private readonly onFrameError = (e: IpcMainEvent, message: string) => {
-    if (e.sender === this.win?.webContents) log.warn("snapshot capture unavailable:", message);
+    if (e.sender === this.win?.webContents) log.warn("snapshot capture is unavailable");
   };
 
   private readonly onStopped = (e: IpcMainEvent, epoch: number) => {
@@ -144,7 +144,7 @@ export class VideoRecorder {
   private readonly onError = (e: IpcMainEvent, message: string) => {
     if (e.sender !== this.win?.webContents) return;
     this.failed = true;
-    log.warn("capture unavailable:", message);
+    log.warn("screen capture is unavailable; diagnostic details were withheld");
     this.startedResolve?.();
     this.startedResolve = null;
     // Unblock a pending stop() if the recorder never really started.
@@ -188,9 +188,9 @@ export class VideoRecorder {
       this.frameWrites.clear();
       await mkdir(this.frameDir, { recursive: true });
       this.stream = createWriteStream(this.file);
-      this.stream.on("error", (err) => {
+      this.stream.on("error", () => {
         this.failed = true;
-        log.warn("video stream write failed:", err instanceof Error ? err.message : err);
+        log.warn("video stream write failed; diagnostic details were withheld");
       });
 
       ipcMain.on("video:chunk", this.onChunk);
@@ -222,15 +222,15 @@ export class VideoRecorder {
         maxWidth: MAX_WIDTH,
         maxHeight: MAX_HEIGHT,
       });
-      log.info("capture requested for screen source", source.id, "->", this.file);
+      log.info("screen capture requested");
       await Promise.race([started, delay(START_TIMEOUT_MS)]);
       if (this.startEpoch == null) {
         log.warn("screen capture did not start; continuing without video");
         await this.teardown();
         await this.removeEmptyArtifacts();
       }
-    } catch (err) {
-      log.warn("failed to start video:", err instanceof Error ? err.message : err);
+    } catch {
+      log.warn("failed to start video capture; diagnostic details were withheld");
       await this.teardown();
       await this.removeEmptyArtifacts();
     }
@@ -281,7 +281,7 @@ export class VideoRecorder {
       ...(framesFile ? { framesFile, frameCount: this.capturedFrames.length } : {}),
     };
     await writeFile(path.join(this.dirFor(file), "video.json"), JSON.stringify(result, null, 2)).catch(
-      (err) => log.warn("failed to write video.json:", err instanceof Error ? err.message : err),
+      () => log.warn("failed to write video metadata"),
     );
     log.info(
       `video saved: ${result.file} (${(bytes / 1_000_000).toFixed(1)} MB, ` +

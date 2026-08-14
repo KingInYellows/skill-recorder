@@ -51,6 +51,19 @@ export interface WhisperLoadOptions {
   onProgress?: (progress: ModelLoadProgress) => void;
 }
 
+interface TransformersLoggingPort {
+  env: { logLevel: number };
+  LogLevel: { readonly NONE: number };
+}
+
+/** Disable Transformers.js and ONNX diagnostic output before any audio is used. */
+export function disableTransformersLogging<T extends TransformersLoggingPort>(
+  transformers: T,
+): T {
+  transformers.env.logLevel = transformers.LogLevel.NONE;
+  return transformers;
+}
+
 let loadedPipe: AsrPipeline | null = null;
 let pipePromise: Promise<AsrPipeline | null> | null = null;
 
@@ -90,7 +103,9 @@ export async function removeLegacyNarrationModelCache(
 async function build(options: WhisperLoadOptions): Promise<AsrPipeline> {
   // Dynamic import: transformers.js + onnxruntime-node are heavy native deps we
   // only ever touch when a model download or transcription is requested.
-  const tf = await import("@huggingface/transformers");
+  const tf = disableTransformersLogging(
+    await import("@huggingface/transformers"),
+  );
 
   // Keep every downloaded model under the app's user-data dir so it survives
   // upgrades and is trivial to locate or clear. First run needs the network once;

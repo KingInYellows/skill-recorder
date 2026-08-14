@@ -30,18 +30,25 @@ test("installCrashGuards registers process handlers and removes them on dispose"
   assert.equal(process.listenerCount("unhandledRejection"), beforeRejections);
 });
 
-test("the uncaughtException guard logs the error and does not rethrow", () => {
+test("process crash guards contain failures without logging attacker-controlled details", () => {
   const { log, errors } = fakeLog();
-  const before = process.listeners("uncaughtException");
+  const canary = "crash-diagnostic-secret-canary";
+  const beforeExceptions = process.listeners("uncaughtException");
+  const beforeRejections = process.listeners("unhandledRejection");
   const dispose = installCrashGuards(log);
   try {
-    const added = process
+    const addedExceptions = process
       .listeners("uncaughtException")
-      .filter((handler) => !before.includes(handler));
-    assert.equal(added.length, 1);
-    const handler = added[0] as (err: unknown) => void;
-    assert.doesNotThrow(() => handler(new Error("simulated write EPIPE")));
-    assert.ok(errors.some((message) => /EPIPE/.test(message)));
+      .filter((handler) => !beforeExceptions.includes(handler));
+    const addedRejections = process
+      .listeners("unhandledRejection")
+      .filter((handler) => !beforeRejections.includes(handler));
+    assert.equal(addedExceptions.length, 1);
+    assert.equal(addedRejections.length, 1);
+    assert.doesNotThrow(() => (addedExceptions[0] as (err: unknown) => void)(new Error(canary)));
+    assert.doesNotThrow(() => (addedRejections[0] as (reason: unknown) => void)(canary));
+    assert.equal(errors.some((message) => message.includes(canary)), false);
+    assert.equal(errors.some((message) => /details were withheld/.test(message)), true);
   } finally {
     dispose();
   }

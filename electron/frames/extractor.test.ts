@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { existsSync, realpathSync } from "node:fs";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -8,7 +8,16 @@ import test from "node:test";
 import sharp from "sharp";
 
 import type { CapturedVideoFrame } from "../../common/frames";
-import { FrameExtractor, nearestCapturedFrame, sampleCapturedFrames } from "./extractor";
+import {
+  FrameExtractor,
+  cleanupLegacyFrameOutputs,
+  LEGACY_FFMPEG_TIMEOUT_MS,
+  legacyFfmpegExecOptions,
+  nearestCapturedFrame,
+  resolveRetainedFramePath,
+  resolveSessionVideoMetadata,
+  sampleCapturedFrames,
+} from "./extractor";
 
 const frame = (file: string, tMs: number): CapturedVideoFrame => ({
   file,
@@ -103,6 +112,20 @@ test("FrameExtractor drops malformed retained frame records", async (t) => {
     JSON.stringify([
       null,
       {
+        file: "../outside.jpg",
+        tMs: 1400,
+        offsetSec: 0.4,
+        source: "event",
+        phash: "",
+      },
+      {
+        file: "nested\\outside.jpg",
+        tMs: 1450,
+        offsetSec: 0.45,
+        source: "scene",
+        phash: "",
+      },
+      {
         file: "event_500.jpg",
         tMs: 1500,
         offsetSec: 0.5,
@@ -114,6 +137,244 @@ test("FrameExtractor drops malformed retained frame records", async (t) => {
 
   const extractor = new FrameExtractor({ framesDir: root, anchorEpochMs: 1000 });
   assert.deepEqual(extractor.manifest.map((entry) => entry.file), ["event_500.jpg"]);
+});
+
+test("legacy FFmpeg calls have a hard timeout and forceful kill policy", () => {
+  assert.deepEqual(legacyFfmpegExecOptions(1234), {
+    maxBuffer: 1234,
+    timeout: LEGACY_FFMPEG_TIMEOUT_MS,
+    killSignal: "SIGKILL",
+  });
+  assert.equal(LEGACY_FFMPEG_TIMEOUT_MS, 45_000);
+});
+
+test("legacy FFmpeg failure cleanup removes every partial output", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "skill-recorder-ffmpeg-cleanup-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const partials = [path.join(root, "one.jpg"), path.join(root, "two.jpg")];
+  await Promise.all(partials.map((file) => writeFile(file, "partial")));
+  await cleanupLegacyFrameOutputs([...partials, path.join(root, "missing.jpg")]);
+  assert.deepEqual(partials.map(existsSync), [false, false]);
+});
+
+test("retained-frame reads reject traversal, absolute paths, and redirected files", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "skill-recorder-retained-path-"));
+  const outside = await mkdtemp(path.join(tmpdir(), "skill-recorder-retained-outside-"));
+  t.after(() => Promise.all([
+    rm(root, { recursive: true, force: true }),
+    rm(outside, { recursive: true, force: true }),
+  ]));
+  const insideFile = path.join(root, "event_500.jpg");
+  const outsideFile = path.join(outside, "secret.jpg");
+  await Promise.all([writeFile(insideFile, "inside"), writeFile(outsideFile, "secret")]);
+
+  assert.equal(
+    resolveRetainedFramePath(root, "event_500.jpg"),
+    realpathSync.native(insideFile),
+  );
+  assert.equal(resolveRetainedFramePath(root, "../secret.jpg"), null);
+  assert.equal(resolveRetainedFramePath(root, outsideFile), null);
+  assert.equal(resolveRetainedFramePath(root, "nested/secret.jpg"), null);
+
+  const redirected = path.join(root, "redirected.jpg");
+  const { symlink } = await import("node:fs/promises");
+  try {
+    await symlink(outsideFile, redirected, "file");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EPERM" || code === "EACCES") {
+      t.skip(`symlink creation unavailable: ${code}`);
+      return;
+    }
+    throw error;
+  }
+  assert.equal(resolveRetainedFramePath(root, "redirected.jpg"), null);
+
+  const redirectedFrames = path.join(root, "frames-link");
+  try {
+    await symlink(outside, redirectedFrames, "junction");
+    assert.equal(
+      resolveRetainedFramePath(redirectedFrames, "secret.jpg", root),
+      null,
+    );
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "EPERM" && code !== "EACCES") throw error;
+    t.diagnostic(`directory junction creation unavailable: ${code}`);
+  }
+});
+
+test("video.json paths stay portable and contained in their canonical session", async (t) => {
+  const sandbox = await mkdtemp(path.join(tmpdir(), "skill-recorder-video-meta-"));
+  t.after(() => rm(sandbox, { recursive: true, force: true }));
+  const session = path.join(sandbox, "sessions", "session-a");
+  const otherSession = path.join(sandbox, "sessions", "session-b");
+  const videoPath = path.join(session, "media", "video.webm");
+  const manifestPath = path.join(session, "metadata", "video-frames.json");
+  const otherVideoPath = path.join(otherSession, "video.webm");
+  const otherManifestPath = path.join(otherSession, "video-frames.json");
+  await Promise.all([
+    mkdir(path.dirname(videoPath), { recursive: true }),
+    mkdir(path.dirname(manifestPath), { recursive: true }),
+    mkdir(otherSession, { recursive: true }),
+  ]);
+  await Promise.all([
+    writeFile(videoPath, "video"),
+    writeFile(manifestPath, "{}"),
+    writeFile(otherVideoPath, "other video"),
+    writeFile(otherManifestPath, "{}"),
+  ]);
+
+  const valid = resolveSessionVideoMetadata(session, {
+    file: "media/video.webm",
+    startEpoch: 1_000,
+    durationMs: 5_000,
+    framesFile: "metadata\\video-frames.json",
+    framesVersion: 1,
+  });
+  assert.equal(valid?.videoPath, realpathSync.native(videoPath));
+  assert.equal(valid?.capturedFramesPath, realpathSync.native(manifestPath));
+
+  const crossSessionVideo = path.relative(session, otherVideoPath).split(path.sep).join("/");
+  const crossSessionManifest = path
+    .relative(session, otherManifestPath)
+    .split(path.sep)
+    .join("/");
+  const base = { file: "media/video.webm", startEpoch: 1_000, durationMs: 5_000 };
+  for (const metadata of [
+    { ...base, file: crossSessionVideo },
+    { ...base, file: otherVideoPath },
+    { ...base, framesFile: crossSessionManifest },
+    { ...base, framesFile: otherManifestPath },
+  ]) {
+    assert.equal(resolveSessionVideoMetadata(session, metadata), null);
+  }
+
+  const linkedManifest = path.join(session, "linked-manifest.json");
+  try {
+    await symlink(otherManifestPath, linkedManifest, "file");
+    assert.equal(
+      resolveSessionVideoMetadata(session, { ...base, framesFile: "linked-manifest.json" }),
+      null,
+    );
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "EPERM" && code !== "EACCES") throw error;
+    t.diagnostic(`file symlink creation unavailable: ${code}`);
+  }
+
+  const linkedSession = path.join(session, "linked-session");
+  try {
+    await symlink(otherSession, linkedSession, "junction");
+    assert.equal(
+      resolveSessionVideoMetadata(session, {
+        ...base,
+        framesFile: "linked-session/video-frames.json",
+      }),
+      null,
+    );
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "EPERM" && code !== "EACCES") throw error;
+    t.diagnostic(`directory junction creation unavailable: ${code}`);
+  }
+
+  const redirectedSession = path.join(sandbox, "sessions", "redirected-session");
+  try {
+    await symlink(otherSession, redirectedSession, "junction");
+    assert.equal(
+      resolveSessionVideoMetadata(redirectedSession, {
+        file: "video.webm",
+        startEpoch: 1_000,
+        durationMs: 5_000,
+        framesFile: "video-frames.json",
+      }),
+      null,
+    );
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "EPERM" && code !== "EACCES") throw error;
+    t.diagnostic(`session junction creation unavailable: ${code}`);
+  }
+});
+
+test("captured-frame manifests reject foreign files and symlink or junction redirects", async (t) => {
+  const sandbox = await mkdtemp(path.join(tmpdir(), "skill-recorder-source-boundary-"));
+  t.after(() => rm(sandbox, { recursive: true, force: true }));
+  const session = path.join(sandbox, "session-a");
+  const otherSession = path.join(sandbox, "session-b");
+  const sourceDir = path.join(session, "video-frames");
+  const framesDir = path.join(session, "frames");
+  const otherSourceDir = path.join(otherSession, "video-frames");
+  const otherFramesDir = path.join(session, "foreign-output");
+  await Promise.all([
+    mkdir(sourceDir, { recursive: true }),
+    mkdir(framesDir, { recursive: true }),
+    mkdir(otherSourceDir, { recursive: true }),
+    mkdir(otherFramesDir, { recursive: true }),
+  ]);
+  const insideFile = path.join(sourceDir, "inside.jpg");
+  const outsideFile = path.join(otherSourceDir, "secret.jpg");
+  await Promise.all([writeFile(insideFile, "inside"), writeFile(outsideFile, "secret")]);
+
+  const entries = [
+    frame("video-frames/inside.jpg", 1_000),
+    frame(path.relative(session, outsideFile).split(path.sep).join("/"), 2_000),
+    frame(outsideFile, 3_000),
+  ];
+
+  const linkedFile = path.join(sourceDir, "linked.jpg");
+  try {
+    await symlink(outsideFile, linkedFile, "file");
+    entries.push(frame("video-frames/linked.jpg", 4_000));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "EPERM" && code !== "EACCES") throw error;
+    t.diagnostic(`file symlink creation unavailable: ${code}`);
+  }
+
+  const linkedDir = path.join(sourceDir, "linked-dir");
+  try {
+    await symlink(otherSourceDir, linkedDir, "junction");
+    entries.push(frame("video-frames/linked-dir/secret.jpg", 5_000));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "EPERM" && code !== "EACCES") throw error;
+    t.diagnostic(`directory junction creation unavailable: ${code}`);
+  }
+
+  const manifestPath = path.join(session, "video-frames.json");
+  await writeFile(
+    manifestPath,
+    JSON.stringify({ version: 1, format: "jpeg", heartbeatMs: 5_000, frames: entries }),
+  );
+  const extractor = new FrameExtractor({
+    capturedFramesPath: manifestPath,
+    capturedFramesSessionDir: session,
+    framesDir,
+    anchorEpochMs: 1_000,
+  });
+  const added = await extractor.extractAtEpochs(entries.map(({ tMs }) => ({ tMs })));
+  assert.equal(added.length, 1);
+  assert.equal(added[0].tMs, 1_000);
+
+  const foreignManifestPath = path.join(otherSession, "video-frames.json");
+  await writeFile(
+    foreignManifestPath,
+    JSON.stringify({
+      version: 1,
+      format: "jpeg",
+      heartbeatMs: 5_000,
+      frames: [frame("video-frames/secret.jpg", 1_000)],
+    }),
+  );
+  const foreignExtractor = new FrameExtractor({
+    capturedFramesPath: foreignManifestPath,
+    capturedFramesSessionDir: session,
+    framesDir: otherFramesDir,
+    anchorEpochMs: 1_000,
+  });
+  assert.deepEqual(await foreignExtractor.extractAtEpochs([{ tMs: 1_000 }]), []);
 });
 
 test("FrameExtractor deduplicates identical source JPEGs without deleting retained files", async (t) => {

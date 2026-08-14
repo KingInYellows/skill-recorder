@@ -206,7 +206,7 @@ test("failed discard retains and post-processes the finalized session", async ()
       resolveConfig: () => ({ ...FULL_CAPTURE, video: false }),
       buildCollectors: () => [],
       deleteSession: async () => {
-        throw new Error("Access denied.");
+        throw new Error("Access denied. api_key=discard-secret-canary");
       },
       postProcess: async () => {
         processed++;
@@ -219,7 +219,11 @@ test("failed discard retains and post-processes the finalized session", async ()
 
     const discarded = await controller.discard();
     assert.equal(discarded.ok, false);
-    assert.match(discarded.error ?? "", /could not be discarded.*access denied/i);
+    assert.equal(
+      discarded.error,
+      "Recording stopped, but its files could not be discarded.",
+    );
+    assert.doesNotMatch(discarded.error ?? "", /discard-secret-canary/i);
     assert.deepEqual(controller.status().lastFinish, {
       sessionId: started.sessionId,
       outcome: "saved",
@@ -230,9 +234,11 @@ test("failed discard retains and post-processes the finalized session", async ()
     });
 
     assert.equal(processed, 1);
+    assert.equal(controller.isPostProcessing(started.sessionId!), true);
     const drained = controller.whenProcessed();
     releaseProcessing();
     await drained;
+    assert.equal(controller.isPostProcessing(started.sessionId!), false);
     assert.deepEqual(controller.status().lastSession, {
       id: started.sessionId,
       processed: true,
@@ -258,11 +264,11 @@ test("unexpected microphone termination updates live status without ending video
 
     assert.equal((await controller.start()).ok, true);
     assert.equal((await controller.setMicrophoneEnabled(true)).ok, true);
-    notifyEnded({ error: "The microphone disconnected." });
+    notifyEnded({ error: "api_key=microphone-secret-canary" });
     assert.equal(controller.status().state, "recording");
     assert.deepEqual(controller.status().microphone, {
       state: "error",
-      error: "The microphone disconnected.",
+      error: "The microphone stopped unexpectedly.",
       activeDevice: null,
     });
     assert.equal((await controller.stop()).ok, true);
@@ -322,7 +328,7 @@ test("microphone failure is surfaced without stopping screen capture", async () 
     assert.equal((await controller.start()).ok, true);
     const result = await controller.setMicrophoneEnabled(true);
     assert.equal(result.ok, false);
-    assert.match(result.error ?? "", /permission denied/i);
+    assert.equal(result.error, "Microphone capture could not be started.");
     assert.equal(controller.status().state, "recording");
     assert.equal(controller.status().microphone.state, "error");
     assert.equal((await controller.stop()).ok, true);
@@ -437,7 +443,9 @@ test("start recovers to idle when collector setup throws", async () => {
       resolveConfig: () => ({ ...FULL_CAPTURE, video: false }),
       buildCollectors: () => {
         attempts += 1;
-        if (attempts === 1) throw new Error("collector build failed");
+        if (attempts === 1) {
+          throw new Error("collector build failed api_key=start-secret-canary");
+        }
         return [];
       },
       deleteSession: async () => undefined,
@@ -447,7 +455,8 @@ test("start recovers to idle when collector setup throws", async () => {
     // a regression leaves the machine reporting "recording" with no way to recover.
     const first = await controller.start();
     assert.equal(first.ok, false);
-    assert.match(first.error ?? "", /collector build failed/i);
+    assert.equal(first.error, "The recording could not be started.");
+    assert.doesNotMatch(first.error ?? "", /start-secret-canary/i);
     assert.equal(controller.status().state, "idle");
     assert.equal(controller.status().transition, "none");
 

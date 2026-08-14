@@ -8,9 +8,8 @@ import { renderDescription } from "../common/describe";
 import { CAPTURED_FRAME_MANIFEST_VERSION } from "../common/frames";
 import type { SessionMeta } from "../common/types";
 import { CorrelationEngine, readEvents } from "./frames/correlate";
-import { FrameExtractor } from "./frames/extractor";
+import { FrameExtractor, resolveSessionVideoMetadata } from "./frames/extractor";
 import { createLogger } from "./logger";
-import type { VideoResult } from "./video/recorder";
 
 const log = createLogger("Pipeline");
 
@@ -19,8 +18,8 @@ function readMeta(sessionDir: string): SessionMeta | null {
   if (!existsSync(p)) return null;
   try {
     return JSON.parse(readFileSync(p, "utf8")) as SessionMeta;
-  } catch (err) {
-    log.warn("unreadable session.json:", err instanceof Error ? err.message : err);
+  } catch {
+    log.warn("session metadata is unreadable; post-processing was skipped");
     return null;
   }
 }
@@ -36,28 +35,24 @@ async function runFrameStage(sessionDir: string): Promise<CorrelationResult | nu
   const videoJsonPath = path.join(sessionDir, "video.json");
   if (!existsSync(videoJsonPath)) return null;
 
-  let video: VideoResult;
+  let rawVideo: unknown;
   try {
-    video = JSON.parse(readFileSync(videoJsonPath, "utf8")) as VideoResult;
-  } catch (err) {
-    log.warn("unreadable video.json; skipping frame stage:", err instanceof Error ? err.message : err);
+    rawVideo = JSON.parse(readFileSync(videoJsonPath, "utf8")) as unknown;
+  } catch {
+    log.warn("video metadata is unreadable; the frame stage was skipped");
     return null;
   }
 
-  const videoPath = path.join(sessionDir, video.file);
-  const capturedFramesPath = video.framesFile
-    ? path.join(sessionDir, video.framesFile)
-    : undefined;
-  const hasVideo = existsSync(videoPath);
-  const hasCapturedFrames = Boolean(capturedFramesPath && existsSync(capturedFramesPath));
-  if (!hasVideo && !hasCapturedFrames) {
+  const video = resolveSessionVideoMetadata(sessionDir, rawVideo);
+  if (!video) {
     log.warn("video and captured frames missing; skipping frame stage");
     return null;
   }
 
   const extractor = new FrameExtractor({
-    ...(hasVideo ? { videoPath } : {}),
-    ...(hasCapturedFrames ? { capturedFramesPath } : {}),
+    ...(video.videoPath ? { videoPath: video.videoPath } : {}),
+    ...(video.capturedFramesPath ? { capturedFramesPath: video.capturedFramesPath } : {}),
+    capturedFramesSessionDir: sessionDir,
     capturedFramesExpected: video.framesVersion === CAPTURED_FRAME_MANIFEST_VERSION,
     framesDir: path.join(sessionDir, "frames"),
     anchorEpochMs: video.startEpoch,
@@ -70,14 +65,14 @@ async function runFrameStage(sessionDir: string): Promise<CorrelationResult | nu
 
   try {
     await extractor.extractAtEpochs(anchors);
-  } catch (err) {
-    log.warn("frame extraction failed:", err instanceof Error ? err.message : err);
+  } catch {
+    log.warn("frame extraction failed; diagnostic details were withheld");
   }
 
   try {
     return await new CorrelationEngine(extractor, sessionDir).run();
-  } catch (err) {
-    log.warn("correlation failed:", err instanceof Error ? err.message : err);
+  } catch {
+    log.warn("frame correlation failed; diagnostic details were withheld");
     return null;
   }
 }
@@ -91,7 +86,7 @@ async function runFrameStage(sessionDir: string): Promise<CorrelationResult | nu
 export async function processSession(sessionDir: string): Promise<void> {
   const meta = readMeta(sessionDir);
   if (!meta) {
-    log.warn("no session.json; skipping processing for", path.basename(sessionDir));
+    log.warn("no session.json; skipping session processing");
     return;
   }
 
@@ -106,7 +101,7 @@ export async function processSession(sessionDir: string): Promise<void> {
       `bundle: ${bundle.stats.stepCount} steps, ${bundle.stats.meaningfulEventCount} events` +
         `${bundle.stats.frameCount ? `, ${bundle.stats.frameCount} frames` : ""} → description.md`,
     );
-  } catch (err) {
-    log.warn("bundle/describe failed:", err instanceof Error ? err.message : err);
+  } catch {
+    log.warn("bundle generation failed; diagnostic details were withheld");
   }
 }

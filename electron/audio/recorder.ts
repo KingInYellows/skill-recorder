@@ -348,13 +348,14 @@ export class AudioRecorder {
       startedReject: null,
       stoppedResolve: null,
     };
-    stream.once("error", (error) => {
+    stream.once("error", () => {
+      const error = "Microphone segment could not be written.";
       active.failed = true;
-      active.error = error.message;
-      active.startedReject?.(error);
-      log.warn("microphone segment write failed:", error.message);
+      active.error = error;
+      active.startedReject?.(new Error(error));
+      log.warn("microphone segment write failed; diagnostic details were withheld");
       if (active.startEpoch != null) {
-        this.finishUnexpected(active, error.message, true);
+        this.finishUnexpected(active, error, true);
       }
     });
     this.active = active;
@@ -417,8 +418,8 @@ export class AudioRecorder {
           STOP_TIMEOUT_MS,
           "Timed out stopping microphone capture.",
         );
-      } catch (error) {
-        log.warn(error instanceof Error ? error.message : String(error));
+      } catch {
+        log.warn("microphone capture did not stop cleanly");
         active.stopEpoch ??= Date.now();
       }
     }
@@ -433,9 +434,7 @@ export class AudioRecorder {
       active.stopEpoch == null
     ) {
       if (existsSync(active.file)) await unlink(active.file).catch(() => undefined);
-      if (active.error) {
-        log.warn("discarded unusable microphone segment:", active.error);
-      }
+      if (active.error) log.warn("discarded an unusable microphone segment");
       return null;
     }
 
@@ -528,7 +527,7 @@ export class AudioRecorder {
     this.permission = "granted";
     this.settingsError = null;
     this.emitSettings();
-    log.info("microphone segment started:", device.label, "at", epoch);
+    log.info("microphone segment started");
   };
 
   private readonly onStopped = (
@@ -555,19 +554,21 @@ export class AudioRecorder {
   private readonly onError = (
     event: IpcMainEvent,
     id: string,
-    error: string,
+    _error: string,
     errorName?: string,
   ) => {
     const active = this.ownedSegment(event, id);
     if (!active) return;
-    const reason = error || "Microphone capture failed.";
+    const reason = isPermissionDenied(errorName)
+      ? "Microphone permission was denied."
+      : "Microphone capture failed.";
     active.error = reason;
     if (isPermissionDenied(errorName)) {
       this.permission = "denied";
       this.settingsError = reason;
       this.emitSettings();
     }
-    log.warn("microphone unavailable:", reason);
+    log.warn("microphone capture became unavailable; diagnostic details were withheld");
     if (active.startEpoch == null) {
       active.failed = true;
       active.startedReject?.(new Error(reason));
@@ -585,12 +586,15 @@ export class AudioRecorder {
 
   private readonly onDeviceError = (
     event: IpcMainEvent,
-    error: string,
+    _error: string,
     errorName?: string,
   ) => {
     if (!this.ownsWindow(event)) return;
-    if (isPermissionDenied(errorName)) this.permission = "denied";
-    this.settingsError = error || "Could not list microphones.";
+    const denied = isPermissionDenied(errorName);
+    if (denied) this.permission = "denied";
+    this.settingsError = denied
+      ? "Microphone permission was denied."
+      : "Could not list microphones.";
     this.emitSettings();
   };
 
@@ -615,8 +619,11 @@ export class AudioRecorder {
       return;
     }
 
-    if (isPermissionDenied(result.errorName)) this.permission = "denied";
-    const error = result.error || "Microphone permission was not granted.";
+    const denied = isPermissionDenied(result.errorName);
+    if (denied) this.permission = "denied";
+    const error = denied
+      ? "Microphone permission was denied."
+      : "Microphone permission was not granted.";
     this.settingsError = error;
     this.emitSettings();
     pending.resolve({ ok: false, error });
@@ -681,8 +688,8 @@ export class AudioRecorder {
                 resolved.preference.groupId ||
                 this.preferences.microphone.groupId,
             };
-      void this.persistPreferences().catch((error) => {
-        this.settingsError = `Could not save the restored microphone selection: ${errorMessage(error)}`;
+      void this.persistPreferences().catch(() => {
+        this.settingsError = "Could not save the restored microphone selection.";
         this.emitSettings();
       });
     }
@@ -772,11 +779,8 @@ export class AudioRecorder {
     if (discardSegment) active.failed = true;
     active.stopRequested = true;
     void this.disable()
-      .catch((disableError) => {
-        log.warn(
-          "failed to release microphone after capture ended:",
-          disableError instanceof Error ? disableError.message : disableError,
-        );
+      .catch(() => {
+        log.warn("failed to release the microphone after capture ended");
       })
       .finally(() => this.onCaptureEnded({ error }));
   }
@@ -798,8 +802,8 @@ export class AudioRecorder {
       this.preferences = readPreferences(raw);
     } catch (error) {
       if (isNodeError(error) && error.code === "ENOENT") return;
-      this.settingsError = `Saved microphone preferences could not be read: ${errorMessage(error)}`;
-      log.warn(this.settingsError);
+      this.settingsError = "Saved microphone preferences could not be read.";
+      log.warn("saved microphone preferences could not be read");
     }
   }
 
@@ -824,10 +828,10 @@ export class AudioRecorder {
   }
 
   private settingsFailure(
-    error: unknown,
+    _error: unknown,
     prefix = "Microphone setup failed",
   ): MicrophoneSettingsResult {
-    const message = `${prefix}: ${errorMessage(error)}`;
+    const message = `${prefix}.`;
     this.settingsError = message;
     this.emitSettings();
     return { ok: false, status: this.settings(), error: message };
@@ -911,17 +915,12 @@ function readActiveDevice(
 
 function readProbeResult(value: unknown): {
   ok: boolean;
-  error?: string;
   errorName?: string;
   devices?: unknown;
 } {
   if (!value || typeof value !== "object") return { ok: false };
   return {
     ok: "ok" in value && value.ok === true,
-    error:
-      "error" in value && typeof value.error === "string"
-        ? value.error
-        : undefined,
     errorName:
       "errorName" in value && typeof value.errorName === "string"
         ? value.errorName
@@ -975,10 +974,6 @@ function isPermissionDenied(errorName: string | undefined): boolean {
 
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {
   return error instanceof Error;
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 function closeStream(stream: WriteStream): Promise<void> {

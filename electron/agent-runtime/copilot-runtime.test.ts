@@ -4,8 +4,14 @@ import test from "node:test";
 import { COPILOT_SIGNED_OUT_ERROR } from "../../common/ipc";
 import {
   CopilotAgentRuntime,
+  defaultClientFactory,
   type CopilotClientPort,
 } from "./copilot-runtime";
+import {
+  createCopilotStderrWriteFilter,
+  installCopilotStderrFilter,
+  type StderrWriteTarget,
+} from "./copilot-stderr-filter";
 import { AgentRuntimeError } from "./errors";
 import type { AgentTool, AgentToolExecutionContext } from "./types";
 
@@ -66,6 +72,111 @@ const submitTool = (handler?: AgentTool["handler"]): AgentTool => ({
   parameters: { type: "object", properties: {} },
   completesRun: true,
   handler: handler ?? (() => ({ textResultForLlm: "accepted", resultType: "success" })),
+});
+
+test("Copilot client disables SDK logging after installing its stderr boundary", () => {
+  const order: string[] = [];
+  const captured: { options?: { logLevel?: string; mode?: string } } = {};
+  const client: CopilotClientPort = {
+    async start() {},
+    async stop() {},
+    async getAuthStatus() {
+      return { isAuthenticated: true };
+    },
+    async listModels() {
+      return [];
+    },
+    async createSession() {
+      throw new Error("not used");
+    },
+  };
+
+  const created = defaultClientFactory(
+    (options) => {
+      order.push("construct");
+      captured.options = options;
+      return client;
+    },
+    () => order.push("filter"),
+  );
+
+  assert.equal(created, client);
+  assert.deepEqual(order, ["filter", "construct"]);
+  assert.equal(captured.options?.logLevel, "none");
+  assert.equal(captured.options?.mode, "empty");
+});
+
+test("Copilot stderr filter removes only exact SDK-prefixed lines", () => {
+  const writes: Array<{ chunk: unknown; args: unknown[]; receiver: unknown }> = [];
+  const receiver = { name: "stderr" };
+  const original = function (
+    this: unknown,
+    chunk: string | Uint8Array,
+    ...args: unknown[]
+  ): boolean {
+    writes.push({ chunk, args, receiver: this });
+    return false;
+  } as typeof process.stderr.write;
+  const scheduled: Array<() => void> = [];
+  const filtered = createCopilotStderrWriteFilter(original, (callback) => {
+    scheduled.push(callback);
+  });
+
+  const safeBuffer = Buffer.from([0, 255, 10]);
+  const safeCallback = () => undefined;
+  assert.equal(
+    Reflect.apply(filtered, receiver, [safeBuffer, safeCallback]),
+    false,
+  );
+  assert.equal(writes[0]?.chunk, safeBuffer);
+  assert.equal(writes[0]?.args[0], safeCallback);
+  assert.equal(writes[0]?.receiver, receiver);
+
+  const mixedCallback = () => undefined;
+  assert.equal(
+    Reflect.apply(filtered, receiver, [
+      "safe one\r\n[CLI subprocess] api_key=cli-secret\r\n" +
+        "safe [copilot-sdk] text\n[copilot-sdk] sdk-secret\nlast",
+      "utf8",
+      mixedCallback,
+    ]),
+    false,
+  );
+  assert.equal(
+    writes[1]?.chunk,
+    "safe one\r\nsafe [copilot-sdk] text\nlast",
+  );
+  assert.deepEqual(writes[1]?.args, ["utf8", mixedCallback]);
+
+  const mixedBytes = Buffer.concat([
+    Buffer.from("[CLI subprocess] binary-secret\n", "ascii"),
+    Buffer.from([255, 0, 10]),
+  ]);
+  assert.equal(Reflect.apply(filtered, receiver, [mixedBytes]), false);
+  assert.deepEqual(writes[2]?.chunk, Buffer.from([255, 0, 10]));
+
+  let suppressedCallbackCalls = 0;
+  assert.equal(
+    Reflect.apply(filtered, receiver, [
+      "[CLI subprocess] only-secret\n[copilot-sdk] another-secret\n",
+      "utf8",
+      () => {
+        suppressedCallbackCalls += 1;
+      },
+    ]),
+    true,
+  );
+  assert.equal(writes.length, 3);
+  assert.equal(suppressedCallbackCalls, 0);
+  assert.equal(scheduled.length, 1);
+  scheduled[0]?.();
+  assert.equal(suppressedCallbackCalls, 1);
+
+  const target = { write: original } as StderrWriteTarget;
+  installCopilotStderrFilter(target);
+  const installed = target.write;
+  installCopilotStderrFilter(target);
+  assert.equal(target.write, installed, "installation is idempotent");
 });
 
 test("Copilot adapter maps auth, models, exact custom tools, and stateful lifecycle", async () => {

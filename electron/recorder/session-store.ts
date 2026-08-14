@@ -65,7 +65,7 @@ export class SessionStore {
     // recording in progress). Capture it instead so callers can react.
     this.eventsStream.on("error", (err) => {
       this.streamError = err instanceof Error ? err : new Error(String(err));
-      log.error("events stream write failed:", this.streamError.message);
+      log.error("the recorded event stream could not be written");
     });
     this.closed = new Promise<void>((resolve) => {
       this.eventsStream.once("close", () => resolve());
