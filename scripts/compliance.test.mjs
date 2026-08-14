@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -107,6 +106,152 @@ const repoLock = JSON.parse(
 const repoPolicy = JSON.parse(
   await readFile(path.join(repoRoot, "third_party", "compliance-policy.json"), "utf8"),
 );
+
+function assertPinnedExternalWorkflowActions(file, source) {
+  for (const [index, line] of source.split(/\r?\n/).entries()) {
+    if (!/^\s*(?:-\s*)?uses:/.test(line)) continue;
+    const parsed = /^\s*(?:-\s*)?uses:\s*(?:"([^"]+)"|'([^']+)'|([^#\s]+))(?:\s+#\s*(\S.*))?\s*$/.exec(
+      line,
+    );
+    assert.ok(parsed, `${file}:${index + 1}: workflow action reference is not statically reviewable`);
+    const reference = parsed[1] ?? parsed[2] ?? parsed[3];
+    if (reference.startsWith("./")) continue;
+    assert.match(
+      reference,
+      /^[^@\s]+\/[^@\s]+@[a-f0-9]{40}$/,
+      `${file}:${index + 1}: external actions must use a full lowercase commit SHA`,
+    );
+    assert.match(
+      parsed[4] ?? "",
+      /^v\d+\.\d+\.\d+$/,
+      `${file}:${index + 1}: pinned external actions need an adjacent release-version comment`,
+    );
+  }
+}
+
+function assertStaticInstallerNpmDiagnostics(file, source) {
+  assert.doesNotMatch(
+    source,
+    /\bconfig\s+get\s+registry\b/i,
+    `${file}: the installer must not read a raw registry URL for display`,
+  );
+  assert.doesNotMatch(
+    source,
+    /\beffective_?registry\b/i,
+    `${file}: the installer must not retain a raw registry URL for diagnostics`,
+  );
+  assert.doesNotMatch(
+    source,
+    /\$_\.Exception\.Message/i,
+    `${file}: the installer must not interpolate raw exception messages`,
+  );
+}
+
+test("every external GitHub Action is pinned to a reviewed commit", async () => {
+  const workflowsDir = path.join(repoRoot, ".github", "workflows");
+  const workflowNames = (await readdir(workflowsDir)).filter((name) => /\.ya?ml$/i.test(name));
+  assert.ok(workflowNames.length > 0, "at least one workflow must be reviewed");
+  for (const name of workflowNames) {
+    assertPinnedExternalWorkflowActions(
+      name,
+      await readFile(path.join(workflowsDir, name), "utf8"),
+    );
+  }
+
+  assert.throws(
+    () => assertPinnedExternalWorkflowActions("mutable.yml", "steps:\n  - uses: actions/checkout@v4\n"),
+    /full lowercase commit SHA/,
+  );
+  assert.throws(
+    () =>
+      assertPinnedExternalWorkflowActions(
+        "unreviewed.yml",
+        `steps:\n  - uses: actions/checkout@${"a".repeat(40)}\n`,
+      ),
+    /release-version comment/,
+  );
+  assert.doesNotThrow(() =>
+    assertPinnedExternalWorkflowActions("local.yml", "jobs:\n  call:\n    uses: ./.github/workflows/local.yml\n"),
+  );
+});
+
+test("installer npm diagnostics cannot echo registry credentials or raw errors", async () => {
+  const [windowsInstaller, unixInstaller] = await Promise.all([
+    readFile(path.join(repoRoot, "install.ps1"), "utf8"),
+    readFile(path.join(repoRoot, "install.sh"), "utf8"),
+  ]);
+  assertStaticInstallerNpmDiagnostics("install.ps1", windowsInstaller);
+  assertStaticInstallerNpmDiagnostics("install.sh", unixInstaller);
+  for (const source of [windowsInstaller, unixInstaller]) {
+    assert.match(source, /Dependencies will be downloaded through the configured npm registry\./);
+    assert.match(
+      source,
+      /npm ci failed\. Dependencies were requested through the configured npm registry\./,
+    );
+    assert.match(source, /--loglevel=silent/);
+    assert.match(source, /--logs-max=0/);
+  }
+  assert.match(
+    windowsInstaller,
+    /-Description "npm ci" `\r?\n\s+-SuppressOutput/,
+    "install.ps1 must suppress native npm diagnostics before issuing a static failure",
+  );
+  assert.match(
+    windowsInstaller,
+    /& \$runtime\.Npm --version --loglevel=silent --logs-max=0 2>\$null/,
+    "install.ps1 must suppress npm-version diagnostics too",
+  );
+  assert.match(
+    windowsInstaller,
+    /-Description "license validation" `\r?\n\s+-SuppressOutput/,
+    "install.ps1 must suppress npm license diagnostics",
+  );
+  assert.match(
+    windowsInstaller,
+    /-Description "local source build" `\r?\n\s+-SuppressOutput/,
+    "install.ps1 must suppress npm build diagnostics",
+  );
+  assert.match(
+    unixInstaller,
+    /--strict-allow-scripts \\\r?\n\s*>\/dev\/null 2>&1 \|\|/,
+    "install.sh must suppress native npm diagnostics before issuing a static failure",
+  );
+  assert.match(
+    unixInstaller,
+    /"\$NPM" --version --loglevel=silent --logs-max=0 2>\/dev\/null/,
+    "install.sh must suppress npm-version diagnostics too",
+  );
+  assert.match(
+    unixInstaller,
+    /"\$NPM" --loglevel=silent --logs-max=0 run compliance:licenses >\/dev\/null 2>&1 \|\|/,
+    "install.sh must suppress npm license diagnostics",
+  );
+  assert.match(
+    unixInstaller,
+    /"\$NPM" --loglevel=silent --logs-max=0 run build >\/dev\/null 2>&1 \|\|/,
+    "install.sh must suppress npm build diagnostics",
+  );
+
+  const credentialCanary = "REGISTRY_CREDENTIAL_CANARY_DO_NOT_LOG";
+  assert.throws(
+    () =>
+      assertStaticInstallerNpmDiagnostics(
+        "unsafe.sh",
+        `effective_registry="$(npm config get registry)"\n` +
+          `warn "https://user:${credentialCanary}@registry.example/ $effective_registry"\n`,
+      ),
+    /raw registry URL/,
+  );
+  assert.throws(
+    () =>
+      assertStaticInstallerNpmDiagnostics(
+        "unsafe.ps1",
+        `$effectiveRegistry = "https://user:${credentialCanary}@registry.example/"\n` +
+          'throw "$($_.Exception.Message) $effectiveRegistry"\n',
+      ),
+    /raw registry URL|raw exception messages/,
+  );
+});
 
 test("license filenames include common suffixed forms", () => {
   assert.equal(isLicenseFileName("LICENSE"), true);
@@ -656,6 +801,17 @@ test("only supported release targets are packaged", () => {
   assert.equal(repoManifest.build.win.target, "nsis");
 });
 
+test("macOS packages declare desktop capture privacy usage", () => {
+  assert.match(
+    repoManifest.build.mac.extendInfo.NSAudioCaptureUsageDescription,
+    /screen-capture framework/,
+  );
+  assert.match(
+    repoManifest.build.mac.extendInfo.NSMicrophoneUsageDescription,
+    /Narrate/,
+  );
+});
+
 test("the lockfile is registry-portable and install scripts are reviewed", async () => {
   assert.doesNotThrow(() => assertPortableLockfileRegistries(repoLock));
   assert.doesNotThrow(() => assertReviewedInstallScripts(repoLock, repoManifest));
@@ -881,6 +1037,7 @@ test("source and release instructions remain compliance-preserving", async () =>
     readme,
     releasing,
     windowsWorkflow,
+    nonWindowsWorkflow,
     electronInstaller,
   ] = await Promise.all([
     readFile(path.join(repoRoot, "install.ps1"), "utf8"),
@@ -893,6 +1050,10 @@ test("source and release instructions remain compliance-preserving", async () =>
       "utf8",
     ),
     readFile(
+      path.join(repoRoot, ".github", "workflows", "non-windows.yml"),
+      "utf8",
+    ),
+    readFile(
       path.join(repoRoot, "scripts", "install-reviewed-electron.mjs"),
       "utf8",
     ),
@@ -901,7 +1062,22 @@ test("source and release instructions remain compliance-preserving", async () =>
   assert.match(windowsInstaller, /\^\[0-9a-fA-F\]\{40\}\$/);
   assert.match(
     windowsInstaller,
-    /https:\/\/codeload\.github\.com\/microsoft\/skill-recorder\/zip\/\$Commit/,
+    /-Uri "\$\(\$sourceRepository\.CodeloadBaseUri\)\/zip\/\$Commit"/,
+  );
+  assert.match(windowsInstaller, /function Resolve-SourceRepository/);
+  assert.match(windowsInstaller, /"microsoft\/skill-recorder"/);
+  assert.match(windowsInstaller, /"KingInYellows\/skill-recorder"/);
+  assert.match(
+    windowsInstaller,
+    /CodeloadBaseUri = "https:\/\/codeload\.github\.com\/microsoft\/skill-recorder"/,
+  );
+  assert.match(
+    windowsInstaller,
+    /CodeloadBaseUri = "https:\/\/codeload\.github\.com\/KingInYellows\/skill-recorder"/,
+  );
+  assert.match(
+    windowsInstaller,
+    /sourceUrl = \$expectedSourceUrl/,
   );
   assert.match(windowsInstaller, /https:\/\/nodejs\.org\/dist\/index\.json/);
   assert.doesNotMatch(
@@ -941,7 +1117,7 @@ test("source and release instructions remain compliance-preserving", async () =>
   );
   assert.match(
     windowsInstaller,
-    /"ci",\s+"--no-audit",\s+"--no-fund",\s+"--ignore-scripts=false",\s+"--dangerously-allow-all-scripts=false",\s+"--strict-allow-scripts"/,
+    /"ci",\s+"--no-audit",\s+"--no-fund",\s+"--loglevel=silent",\s+"--logs-max=0",\s+"--ignore-scripts=false",\s+"--dangerously-allow-all-scripts=false",\s+"--strict-allow-scripts"/,
   );
   assert.match(windowsInstaller, /"scripts\\check-lockfile-portability\.mjs"/);
   assert.match(windowsInstaller, /"scripts\\install-reviewed-electron\.mjs"/);
@@ -954,8 +1130,14 @@ test("source and release instructions remain compliance-preserving", async () =>
     windowsInstaller,
     /Move-DirectoryTree -Source \$expandedDirectory -Destination \$runtimeDirectory/,
   );
-  assert.match(windowsInstaller, /@?\("run", "compliance:licenses"\)/);
-  assert.match(windowsInstaller, /@?\("run", "build"\)/);
+  assert.match(
+    windowsInstaller,
+    /@?\("--loglevel=silent", "--logs-max=0", "run", "compliance:licenses"\)/,
+  );
+  assert.match(
+    windowsInstaller,
+    /@?\("--loglevel=silent", "--logs-max=0", "run", "build"\)/,
+  );
   assert.doesNotMatch(
     windowsInstaller,
     /github\.com\/microsoft\/skill-recorder\/releases\/download/i,
@@ -976,7 +1158,27 @@ test("source and release instructions remain compliance-preserving", async () =>
   assert.match(unixInstaller, /\^\[0-9a-fA-F\]\{40\}\$/);
   assert.match(
     unixInstaller,
-    /https:\/\/codeload\.github\.com\/microsoft\/skill-recorder\/tar\.gz\/\$COMMIT/,
+    /download "\$SOURCE_ARCHIVE_BASE\/tar\.gz\/\$COMMIT"/,
+  );
+  assert.match(
+    unixInstaller,
+    /SOURCE_REPOSITORY="\$\{SKILL_RECORDER_SOURCE_REPOSITORY:-microsoft\/skill-recorder\}"/,
+  );
+  assert.match(
+    unixInstaller,
+    /SOURCE_ARCHIVE_BASE="https:\/\/codeload\.github\.com\/microsoft\/skill-recorder"/,
+  );
+  assert.match(
+    unixInstaller,
+    /SOURCE_ARCHIVE_BASE="https:\/\/codeload\.github\.com\/KingInYellows\/skill-recorder"/,
+  );
+  assert.match(
+    unixInstaller,
+    /cat "\$source_directory\/\.skill-recorder-source-repository" 2>\/dev\/null \|\| true\)" = "\$SOURCE_REPOSITORY"/,
+  );
+  assert.match(
+    unixInstaller,
+    /printf '%s\\n' "\$SOURCE_REPOSITORY" > \.skill-recorder-source-repository/,
   );
   assert.match(unixInstaller, /https:\/\/nodejs\.org\/dist\/latest-v24\.x/);
   assert.doesNotMatch(
@@ -990,7 +1192,7 @@ test("source and release instructions remain compliance-preserving", async () =>
   assert.match(unixInstaller, /SHASUMS256\.txt/);
   assert.match(
     unixInstaller,
-    /"\$NPM" ci \\\s+--no-audit \\\s+--no-fund \\\s+--ignore-scripts=false \\\s+--dangerously-allow-all-scripts=false \\\s+--strict-allow-scripts/,
+    /"\$NPM" ci \\\s+--no-audit \\\s+--no-fund \\\s+--loglevel=silent \\\s+--logs-max=0 \\\s+--ignore-scripts=false \\\s+--dangerously-allow-all-scripts=false \\\s+--strict-allow-scripts/,
   );
   assert.match(
     unixInstaller,
@@ -1001,8 +1203,14 @@ test("source and release instructions remain compliance-preserving", async () =>
     /"\$NODE" "scripts\/install-reviewed-electron\.mjs"/,
   );
   assert.doesNotMatch(unixInstaller, /node_modules\/electron\/install\.js/);
-  assert.match(unixInstaller, /"\$NPM" run compliance:licenses/);
-  assert.match(unixInstaller, /"\$NPM" run build/);
+  assert.match(
+    unixInstaller,
+    /"\$NPM" --loglevel=silent --logs-max=0 run compliance:licenses/,
+  );
+  assert.match(
+    unixInstaller,
+    /"\$NPM" --loglevel=silent --logs-max=0 run build/,
+  );
   assert.match(unixInstaller, /\.compliance\/licenses\/LGPL-3\.0\.txt/);
   assert.match(unixInstaller, /@github\/copilot-\$\{PLATFORM\}-\$\{ARCHITECTURE\}/);
   assert.doesNotMatch(
@@ -1053,6 +1261,30 @@ test("source and release instructions remain compliance-preserving", async () =>
   assert.match(releasing, /Never silently replace an asset or move a release tag/i);
   assert.match(
     windowsWorkflow,
-    /- name: Test commit-pinned source installation\r?\n\s+shell: powershell/,
+    /- name: Test checked-out candidate source installation\r?\n\s+if:/,
+  );
+  assert.match(
+    windowsWorkflow,
+    /SKILL_RECORDER_SOURCE_REPOSITORY: KingInYellows\/skill-recorder/,
+  );
+  assert.match(
+    windowsWorkflow,
+    /Test commit-pinned Microsoft clean mirror \(external PR fallback\)/,
+  );
+  assert.match(
+    windowsWorkflow,
+    /https:\/\/github\.com\/microsoft\/skill-recorder\.git refs\/heads\/main/,
+  );
+  assert.match(
+    nonWindowsWorkflow,
+    /- name: Test checked-out candidate source installation\r?\n\s+if:/,
+  );
+  assert.match(
+    nonWindowsWorkflow,
+    /SKILL_RECORDER_SOURCE_REPOSITORY: KingInYellows\/skill-recorder/,
+  );
+  assert.match(
+    nonWindowsWorkflow,
+    /Test commit-pinned Microsoft clean mirror \(external PR fallback\)/,
   );
 });

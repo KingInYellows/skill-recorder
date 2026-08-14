@@ -9,6 +9,7 @@ set -euo pipefail
 umask 077
 
 COMMIT="${SKILL_RECORDER_COMMIT:-}"
+SOURCE_REPOSITORY="${SKILL_RECORDER_SOURCE_REPOSITORY:-microsoft/skill-recorder}"
 INSTALL_ROOT="${SKILL_RECORDER_INSTALL_ROOT:-}"
 NO_LAUNCH="${SKILL_RECORDER_NO_LAUNCH:-}"
 DETACHED="${SKILL_RECORDER_DETACHED:-}"
@@ -26,6 +27,18 @@ if [[ ! "$COMMIT" =~ ^[0-9a-fA-F]{40}$ ]]; then
   die "Set SKILL_RECORDER_COMMIT to the full 40-character release commit SHA."
 fi
 COMMIT="$(printf '%s' "$COMMIT" | tr 'A-F' 'a-f')"
+
+case "$SOURCE_REPOSITORY" in
+  microsoft/skill-recorder)
+    SOURCE_ARCHIVE_BASE="https://codeload.github.com/microsoft/skill-recorder"
+    ;;
+  KingInYellows/skill-recorder)
+    SOURCE_ARCHIVE_BASE="https://codeload.github.com/KingInYellows/skill-recorder"
+    ;;
+  *)
+    die "SKILL_RECORDER_SOURCE_REPOSITORY must be exactly 'microsoft/skill-recorder' or 'KingInYellows/skill-recorder'."
+    ;;
+esac
 
 SYSTEM="$(uname -s)"
 MACHINE="$(uname -m)"
@@ -245,6 +258,8 @@ validate_existing_install() {
   local source_directory="$1"
   [ "$(cat "$source_directory/.skill-recorder-commit" 2>/dev/null || true)" = "$COMMIT" ] ||
     die "Existing installation metadata does not match commit $COMMIT."
+  [ "$(cat "$source_directory/.skill-recorder-source-repository" 2>/dev/null || true)" = "$SOURCE_REPOSITORY" ] ||
+    die "Existing installation metadata does not match the requested source repository."
   local lock_hash
   lock_hash="$(sha256_file "$source_directory/package-lock.json")"
   [ "$(cat "$source_directory/.skill-recorder-lock-sha256" 2>/dev/null || true)" = "$lock_hash" ] ||
@@ -266,7 +281,7 @@ build_source_install() {
   local source_directory="$1"
   local archive="$WORK_DIR/skill-recorder-$COMMIT.tar.gz"
   info "Downloading Skill Recorder source commit $COMMIT."
-  download "https://codeload.github.com/microsoft/skill-recorder/tar.gz/$COMMIT" "$archive"
+  download "$SOURCE_ARCHIVE_BASE/tar.gz/$COMMIT" "$archive"
 
   local top_directory
   top_directory="$(tar -tzf "$archive" | awk -F/ 'NR == 1 { first = $1 } END { print first }')"
@@ -283,31 +298,31 @@ build_source_install() {
   unset NPM_CONFIG_ALLOW_SCRIPTS npm_config_allow_scripts
 
   if [ -n "${MACHINE_NPM_CONFIG:-}" ]; then
-    info "Applying this machine's npm configuration from $MACHINE_NPM_CONFIG."
+    info "Applying this machine's npm configuration."
     export NPM_CONFIG_GLOBALCONFIG="$MACHINE_NPM_CONFIG"
   fi
 
   info "Validating portable dependency policy."
   local npm_version
-  npm_version="$("$NPM" --version)" || die "Could not determine the bundled npm version."
+  npm_version="$("$NPM" --version --loglevel=silent --logs-max=0 2>/dev/null)" ||
+    die "Could not determine the bundled npm version."
   "$NODE" "scripts/check-lockfile-portability.mjs" --npm-version "$npm_version"
 
-  info "Installing lockfile-pinned dependencies through the configured npm registry. Deprecation notices from transitive tooling do not by themselves mean installation failed."
-  local effective_registry
-  effective_registry="$("$NPM" config get registry 2>/dev/null | tail -n 1 | tr -d '\r')" ||
-    effective_registry=""
-  [ -n "$effective_registry" ] || effective_registry="the configured npm registry"
-  info "Dependencies will be downloaded from $effective_registry."
+  info "Installing lockfile-pinned dependencies through the configured npm registry. Package-manager diagnostics are withheld to keep registry configuration private."
+  info "Dependencies will be downloaded through the configured npm registry."
 
   "$NPM" ci \
     --no-audit \
     --no-fund \
+    --loglevel=silent \
+    --logs-max=0 \
     --ignore-scripts=false \
     --dangerously-allow-all-scripts=false \
-    --strict-allow-scripts ||
+    --strict-allow-scripts \
+    >/dev/null 2>&1 ||
     die "$(
       printf '%s' \
-        "npm ci failed. Dependencies were requested from $effective_registry. " \
+        "npm ci failed. Dependencies were requested through the configured npm registry. " \
         "If your network blocks that registry, configure a compatible mirror for this " \
         "machine with 'npm config set registry <url> --location=global' and run the " \
         "installer again. The lockfile's integrity hashes are verified whichever " \
@@ -388,14 +403,17 @@ build_source_install() {
   fi
 
   info "Generating and validating platform license materials."
-  "$NPM" run compliance:licenses
+  "$NPM" --loglevel=silent --logs-max=0 run compliance:licenses >/dev/null 2>&1 ||
+    die "Dependency license validation failed."
   [ -f .compliance/licenses/LGPL-3.0.txt ] ||
     die "The canonical LGPL-3.0 text was not generated."
 
   info "Building Skill Recorder locally."
-  "$NPM" run build
+  "$NPM" --loglevel=silent --logs-max=0 run build >/dev/null 2>&1 ||
+    die "The local source build failed."
 
   printf '%s\n' "$COMMIT" > .skill-recorder-commit
+  printf '%s\n' "$SOURCE_REPOSITORY" > .skill-recorder-source-repository
   sha256_file package-lock.json > .skill-recorder-lock-sha256
   sha256_file "$electron" > .skill-recorder-electron-sha256
   sha256_file "$copilot" > .skill-recorder-copilot-sha256
@@ -454,6 +472,10 @@ write_macos_app() {
       '  <string>10.15</string>' \
       '  <key>NSHighResolutionCapable</key>' \
       '  <true/>' \
+      '  <key>NSMicrophoneUsageDescription</key>' \
+      '  <string>Skill Recorder uses your microphone only while Narrate is enabled.</string>' \
+      '  <key>NSAudioCaptureUsageDescription</key>' \
+      '  <string>Skill Recorder uses the macOS screen-capture framework to record on-screen work. System audio is not recorded.</string>' \
       '</dict>' \
       '</plist>'
   } > "$plist_temporary"

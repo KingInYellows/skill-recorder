@@ -22,9 +22,11 @@ if ($parseErrors.Count -ne 0) {
 
 $helperNames = @(
   "ConvertTo-ExtendedLengthPath",
+  "Invoke-CheckedCommand",
   "Move-DirectoryTree",
   "Remove-DirectoryTree",
-  "Resolve-MachineNpmConfigPath"
+  "Resolve-MachineNpmConfigPath",
+  "Resolve-SourceRepository"
 )
 $functionDefinitions = @(
   $installerAst.FindAll(
@@ -46,6 +48,44 @@ $helperSource = @(
 )
 . ([scriptblock]::Create($helperSource -join [Environment]::NewLine))
 
+$defaultSource = Resolve-SourceRepository -Candidate $null
+if (
+  $defaultSource.Name -ne "microsoft/skill-recorder" -or
+  $defaultSource.CacheKey -ne "microsoft-skill-recorder" -or
+  $defaultSource.CodeloadBaseUri -ne "https://codeload.github.com/microsoft/skill-recorder" -or
+  $defaultSource.WebBaseUri -ne "https://github.com/microsoft/skill-recorder"
+) {
+  throw "The default installer source repository is not the Microsoft repository."
+}
+
+$forkSource = Resolve-SourceRepository -Candidate "KingInYellows/skill-recorder"
+if (
+  $forkSource.Name -ne "KingInYellows/skill-recorder" -or
+  $forkSource.CacheKey -ne "kinginyellows-skill-recorder" -or
+  $forkSource.CodeloadBaseUri -ne "https://codeload.github.com/KingInYellows/skill-recorder" -or
+  $forkSource.WebBaseUri -ne "https://github.com/KingInYellows/skill-recorder"
+) {
+  throw "The allowlisted fork source repository did not resolve to fixed HTTPS origins."
+}
+
+foreach ($invalidSource in @(
+  "kinginyellows/skill-recorder",
+  "KingInYellows/skill-recorder/../attacker/repository",
+  "attacker/repository",
+  " ",
+  "https://github.com/KingInYellows/skill-recorder",
+  "KingInYellows/skill-recorder`nattacker/repository"
+)) {
+  try {
+    $null = Resolve-SourceRepository -Candidate $invalidSource
+    throw "Resolve-SourceRepository accepted a non-allowlisted source."
+  } catch {
+    if ($_.Exception.Message -notmatch "must be exactly") {
+      throw
+    }
+  }
+}
+
 $uncPath = ConvertTo-ExtendedLengthPath -Path "\\server\share\folder"
 if ($uncPath -ne "\\?\UNC\server\share\folder") {
   throw "Extended-length UNC conversion returned an unexpected path: $uncPath"
@@ -57,12 +97,48 @@ $npmConfigRoot = Join-Path (
 New-Item -ItemType Directory -Path $npmConfigRoot -Force | Out-Null
 try {
   $machineNpmrc = Join-Path $npmConfigRoot "npmrc"
-  Set-Content -LiteralPath $machineNpmrc -Value "registry=https://example.invalid/npm/" -Encoding ASCII
+  $credentialCanary = "REGISTRY_CREDENTIAL_CANARY_DO_NOT_LOG"
+  Set-Content `
+    -LiteralPath $machineNpmrc `
+    -Value "registry=https://user:$credentialCanary@example.invalid/npm/" `
+    -Encoding ASCII
   $missingNpmrc = Join-Path $npmConfigRoot "missing\npmrc"
 
-  $resolved = Resolve-MachineNpmConfigPath -CandidatePaths @($missingNpmrc, $machineNpmrc)
+  $resolutionOutput = @(
+    Resolve-MachineNpmConfigPath -CandidatePaths @($missingNpmrc, $machineNpmrc)
+  )
+  if (($resolutionOutput -join [Environment]::NewLine).Contains($credentialCanary)) {
+    throw "Resolve-MachineNpmConfigPath exposed npm configuration content."
+  }
+  $resolved = $resolutionOutput[-1]
   if ($resolved -ne [IO.Path]::GetFullPath($machineNpmrc)) {
     throw "Resolve-MachineNpmConfigPath skipped the existing npmrc: $resolved"
+  }
+
+  $fakeNpm = Join-Path $npmConfigRoot "credential-canary.cmd"
+  Set-Content -LiteralPath $fakeNpm -Value @(
+    "@echo $credentialCanary 1>&2",
+    "@exit /b 7"
+  ) -Encoding ASCII
+  $suppressedOutput = @(
+    & {
+      try {
+        Invoke-CheckedCommand `
+          -FilePath $fakeNpm `
+          -Arguments @("ci") `
+          -Description "synthetic npm" `
+          -SuppressOutput
+      } catch {
+        Write-Output $_.Exception.Message
+      }
+    } *>&1
+  )
+  $suppressedText = $suppressedOutput -join [Environment]::NewLine
+  if ($suppressedText.Contains($credentialCanary)) {
+    throw "Invoke-CheckedCommand exposed native npm diagnostics."
+  }
+  if ($suppressedText -notmatch "synthetic npm failed with exit code 7") {
+    throw "Invoke-CheckedCommand did not retain its static failure category."
   }
 
   # npm prints "undefined" when no global config is configured; it is not a path.
