@@ -2,21 +2,55 @@ import {
   buildTargetFor,
   type BuildTarget,
   type SkillArchitecture,
+  type TargetPlacement,
 } from "../common/architecture-registry";
-import type { SkillPlacement } from "../common/ipc";
 
 export interface SkillPlacementAction {
-  placement: SkillPlacement;
+  placement: TargetPlacement;
   primary: boolean;
   label: string;
   title: string;
 }
 
 export interface SkillPlacementModel {
-  defaultPlacement: SkillPlacement;
+  defaultPlacement: TargetPlacement;
   actions: readonly SkillPlacementAction[];
   installDoneTitle: string;
   installDoneMessage: string;
+}
+
+function placementPresentation(
+  placement: TargetPlacement,
+  target: BuildTarget,
+  primary: boolean,
+): Pick<SkillPlacementAction, "label" | "title"> {
+  switch (placement) {
+    case "copilot-user":
+      return {
+        label: "Install for GitHub Copilot user",
+        title: "Install the skill in your GitHub Copilot user skill folder",
+      };
+    case "codex-user":
+      return {
+        label: "Install for Codex user",
+        title: "Install the skill in your Codex user skill folder",
+      };
+    case "codex-repository":
+      return {
+        label: "Install in Codex repository…",
+        title: "Choose a repository and install the skill in its Codex skill folder",
+      };
+    case "export":
+      return {
+        label: primary ? "Export skill" : "Export…",
+        title: "Download the skill package to a folder you choose",
+      };
+    case "install":
+      return {
+        label: `Add to ${target.installTargetLabel}`,
+        title: `Add the skill to ${target.installTargetLabel} so it loads automatically`,
+      };
+  }
 }
 
 export function skillTargetFor(architecture: SkillArchitecture): BuildTarget {
@@ -32,16 +66,7 @@ export function skillPlacementModel(target: BuildTarget): SkillPlacementModel {
   const placements = [...target.placements.slice(1), defaultPlacement];
   const actions = placements.map((placement) => {
     const primary = placement === defaultPlacement;
-    const label =
-      placement === "install"
-        ? `Add to ${target.installTargetLabel}`
-        : primary
-          ? "Export skill"
-          : "Export…";
-    const title =
-      placement === "install"
-        ? `Add the skill to ${target.installTargetLabel} so it loads automatically`
-        : "Download the skill to a folder you choose";
+    const { label, title } = placementPresentation(placement, target, primary);
     return { placement, primary, label, title };
   });
 

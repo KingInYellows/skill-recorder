@@ -11,12 +11,14 @@ import type {
   SessionSummary,
   SkillBuildProgress,
   SkillPlacement,
+  SkillPlacementPreview,
 } from "../common/ipc";
 import { isCopilotSignedOutError } from "../common/ipc";
 import type {
   BuildTarget,
   BuiltSkill,
   SkillArchitecture,
+  SkillDelivery,
   SkillPlan,
 } from "../common/skill";
 import {
@@ -1032,7 +1034,79 @@ function TargetPicker({
 
 /* --- Skill builder ------------------------------------------------------- */
 
-type BuildPhase = "loading" | "ready" | "planning" | "plan" | "creating" | "done";
+type BuildPhase =
+  | "loading"
+  | "ready"
+  | "planning"
+  | "plan"
+  | "creating"
+  | "previewing"
+  | "preview"
+  | "applying"
+  | "done";
+
+function skillPlacementLabel(placement: SkillPlacement): string {
+  switch (placement) {
+    case "copilot-user":
+      return "GitHub Copilot user";
+    case "codex-user":
+      return "Codex user";
+    case "codex-repository":
+      return "Codex repository";
+    case "export":
+      return "Exported package";
+  }
+}
+
+function skillHostLabel(host: SkillDelivery["host"]): string {
+  switch (host) {
+    case "github-copilot":
+      return "GitHub Copilot";
+    case "codex":
+      return "Codex";
+    case "portable":
+      return "Portable host";
+  }
+}
+
+function skillScopeLabel(scope: SkillDelivery["scope"]): string {
+  switch (scope) {
+    case "user":
+      return "User scope";
+    case "repository":
+      return "Repository scope";
+    case "export":
+      return "Export scope";
+  }
+}
+
+function compatibilityStatusLabel(
+  compatibility: SkillDelivery["compatibility"],
+): string {
+  switch (compatibility) {
+    case "verified":
+      return "Verified compatibility";
+    case "expected":
+      return "Expected compatibility";
+    case "manual-gate":
+      return "Manual verification required";
+  }
+}
+
+function previewOperationLabel(
+  operation: SkillPlacementPreview["operation"],
+): string {
+  switch (operation) {
+    case "new-install":
+      return "New installation";
+    case "owned-update":
+      return "Owned update";
+    case "collision":
+      return "Unowned collision";
+    case "refusal":
+      return "Refused";
+  }
+}
 
 function BuilderDestinationDisclosure({
   settings,
@@ -1071,8 +1145,15 @@ function SkillBuilderView({
   onClose: () => void;
 }) {
   const defaultPlacementFor = useCallback(
-    (architecture: SkillArchitecture): SkillPlacement =>
-      skillPlacementModel(skillTargetFor(architecture)).defaultPlacement,
+    (architecture: SkillArchitecture): SkillPlacement => {
+      const defaultPlacement = skillPlacementModel(
+        skillTargetFor(architecture),
+      ).defaultPlacement;
+      if (defaultPlacement === "install") {
+        throw new Error("Skill targets must use an explicit placement.");
+      }
+      return defaultPlacement;
+    },
     [],
   );
   // If this recording is already a skill, hold on a spinner until we've loaded it,
@@ -1082,8 +1163,10 @@ function SkillBuilderView({
   const [plan, setPlan] = useState<SkillPlan | null>(null);
   const [statusLine, setStatusLine] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const [exportedPath, setExportedPath] = useState("");
-  const [builtName, setBuiltName] = useState("");
+  const [preview, setPreview] = useState<SkillPlacementPreview | null>(null);
+  const [builtSkill, setBuiltSkill] = useState<BuiltSkill | null>(null);
+  const [removeConfirmId, setRemoveConfirmId] = useState<string | null>(null);
+  const [deliveryBusyId, setDeliveryBusyId] = useState<string | null>(null);
   const canceled = useRef(false);
   const inFlight = useRef(false);
   const [placement, setPlacement] = useState<SkillPlacement>(() => defaultPlacementFor(initialArch));
@@ -1101,18 +1184,18 @@ function SkillBuilderView({
     };
   }, [sessionId]);
 
-  // Reopen straight to the exported state if this recording already has a skill.
+  // Reopen straight to the persisted delivery state if this recording already has a skill.
   useEffect(() => {
     let live = true;
     void window.skillRecorder.getSkill(sessionId).then((s: BuiltSkill | null) => {
       if (!live) return;
-      if (s?.exportedPath) {
-        setBuiltName(s.name);
-        setExportedPath(s.exportedPath);
+      if (s && (s.deliveries.length > 0 || s.exportedPath)) {
+        setBuiltSkill(s);
         setArchitecture(s.architecture);
-        // We don't persist how it was placed, so reopening infers the architecture's
-        // current default placement from the manifest.
-        setPlacement(defaultPlacementFor(s.architecture));
+        setPlacement(
+          s.deliveries[s.deliveries.length - 1]?.placement ??
+            defaultPlacementFor(s.architecture),
+        );
         if (s.plan) setPlan(s.plan);
         setPhase("done");
       } else if (hasSkill) {
@@ -1135,9 +1218,14 @@ function SkillBuilderView({
     canceled.current = false;
     inFlight.current = true;
     setError(null);
+    setPreview(null);
     setStatusLine("Planning the skill…");
     setPhase("planning");
-    const res = await window.skillRecorder.buildSkill({ sessionId, architecture });
+    const res = await window.skillRecorder.buildSkill({
+      sessionId,
+      architecture,
+      placement,
+    });
     inFlight.current = false;
     if (res.ok && res.plan) {
       setPlan(res.plan);
@@ -1146,42 +1234,112 @@ function SkillBuilderView({
       setError(res.error ?? "Planning failed");
       setPhase("ready");
     }
-  }, [sessionId, architecture]);
+  }, [sessionId, architecture, placement]);
 
-  const place = useCallback(
-    async (which: SkillPlacement) => {
-      if (!plan) return;
-      let reviewedPlan: SkillPlan;
-      try {
-        reviewedPlan = SkillPlanSchema.parse({
-          ...plan,
-          allowedTools: normalizeAllowedTools(plan.allowedTools),
-        });
-      } catch {
-        setError("Fix the reviewed plan and Approved allowed tools before creating the skill.");
-        return;
-      }
-      canceled.current = false;
-      inFlight.current = true;
+  const previewDelivery = useCallback(async () => {
+    if (!plan) return;
+    let reviewedPlan: SkillPlan;
+    try {
+      reviewedPlan = SkillPlanSchema.parse({
+        ...plan,
+        allowedTools: normalizeAllowedTools(plan.allowedTools),
+      });
+    } catch {
+      setError("Fix the reviewed plan and Approved allowed tools before previewing the skill.");
+      return;
+    }
+
+    setPlan(reviewedPlan);
+    setError(null);
+    setPreview(null);
+    setStatusLine("Rendering and validating the exact package…");
+    setPhase("previewing");
+    const res = await window.skillRecorder.previewSkill({
+      sessionId,
+      plan: reviewedPlan,
+      placement,
+    });
+    if (res.ok && res.preview) {
+      setPreview(res.preview);
+      setPhase("preview");
+    } else if (res.canceled) {
+      setPhase("plan");
+    } else {
+      setError(res.error ?? "Could not preview the skill delivery");
+      setPhase("plan");
+    }
+  }, [sessionId, plan, placement]);
+
+  const applyPreview = useCallback(async () => {
+    if (!preview?.canApply || !preview.previewId) return;
+
+    setError(null);
+    setStatusLine("Applying the reviewed delivery…");
+    setPhase("applying");
+    const res = await window.skillRecorder.createSkill({
+      sessionId,
+      previewId: preview.previewId,
+    });
+    if (res.ok && res.skill) {
+      setBuiltSkill(res.skill);
+      setPreview(null);
+      setRemoveConfirmId(null);
+      setPhase("done");
+    } else if (res.canceled) {
+      setPreview(null);
+      setStatusLine("Preview discarded. Review the plan and preview it again.");
+      setPhase("plan");
+    } else {
+      setPreview(null);
+      setError(res.error ?? "Could not apply the skill delivery");
+      setPhase("plan");
+    }
+  }, [sessionId, preview]);
+
+  const revealDelivery = useCallback(
+    async (deliveryId: string) => {
       setError(null);
-      setStatusLine(which === "export" ? "Exporting the skill…" : "Writing the skill…");
-      setPhase("creating");
-      const res = await window.skillRecorder.createSkill(sessionId, reviewedPlan, which);
-      inFlight.current = false;
-      if (res.ok && res.skill) {
-        setBuiltName(res.skill.name);
-        setExportedPath(res.path ?? res.skill.exportedPath ?? "");
-        setPlacement(res.placement ?? which);
-        setPhase("done");
-      } else if (res.canceled) {
-        // User dismissed the export folder picker — quietly return to the plan.
-        setPhase("plan");
-      } else if (!canceled.current) {
-        setError(res.error ?? "Could not create the skill");
-        setPhase("plan");
+      setDeliveryBusyId(deliveryId);
+      const res = await window.skillRecorder.revealSkill({ sessionId, deliveryId });
+      setDeliveryBusyId(null);
+      if (!res.ok) setError(res.error ?? "Could not reveal this exact delivery");
+    },
+    [sessionId],
+  );
+
+  const revealLegacyDelivery = useCallback(async () => {
+    setError(null);
+    setDeliveryBusyId("legacy");
+    const res = await window.skillRecorder.revealSkill({ sessionId });
+    setDeliveryBusyId(null);
+    if (!res.ok) setError(res.error ?? "Could not reveal this legacy skill");
+  }, [sessionId]);
+
+  const removeDelivery = useCallback(
+    async (deliveryId: string) => {
+      if (removeConfirmId !== deliveryId) return;
+      setError(null);
+      setDeliveryBusyId(deliveryId);
+      const res = await window.skillRecorder.removeSkill({ sessionId, deliveryId });
+      setDeliveryBusyId(null);
+      setRemoveConfirmId(null);
+      if (res.ok) {
+        setBuiltSkill((current) =>
+          res.skill ??
+          (current
+            ? {
+                ...current,
+                deliveries: current.deliveries.filter(
+                  (delivery) => delivery.id !== deliveryId,
+                ),
+              }
+            : current),
+        );
+      } else if (res.error) {
+        setError(res.error);
       }
     },
-    [sessionId, plan],
+    [sessionId, removeConfirmId],
   );
 
   const cancelRun = useCallback(async () => {
@@ -1192,7 +1350,8 @@ function SkillBuilderView({
     setPhase(plan ? "plan" : "ready");
   }, [sessionId, plan]);
 
-  const busy = phase === "planning" || phase === "creating";
+  const busy =
+    phase === "planning" || phase === "previewing" || phase === "applying";
 
   return (
     <section className="ws">
@@ -1202,16 +1361,19 @@ function SkillBuilderView({
           <span className="ws-when">{formatWhen(startedAt)}</span>
         </div>
         <div className="ws-head-actions">
-          {providerSettings && phase !== "done" && (
-            <span className="provider-route-chip" title={providerSettings.destination.origin}>
-              {providerSettings.destination.label}
-              {providerSettings.provider === "openai-compatible" ? ` · ${providerSettings.model}` : ""}
-            </span>
-          )}
+          {providerSettings &&
+            (phase === "ready" || phase === "planning" || phase === "plan") && (
+              <span className="provider-route-chip" title={providerSettings.destination.origin}>
+                {providerSettings.destination.label}
+                {providerSettings.provider === "openai-compatible"
+                  ? ` · ${providerSettings.model}`
+                  : ""}
+              </span>
+            )}
           <button
             className="ghost"
             onClick={onClose}
-            disabled={busy}
+            disabled={busy || deliveryBusyId !== null}
             title={phase === "done" ? "View this recording's analysis" : "Back to the analysis"}
           >
             {phase === "done" ? "Analysis" : "Close"}
@@ -1233,6 +1395,28 @@ function SkillBuilderView({
           <div className="sb-arch">
             <p className="sb-lead">Build a {archLabel(architecture)} skill from this recording.</p>
             <BuilderDestinationDisclosure settings={providerSettings} />
+            <div className="sb-placement-picker" role="group" aria-label="Skill destination">
+              <span className="eyebrow">Choose the delivery target before planning</span>
+              <div className="arch-grid">
+                {placementModel.actions.map((action) => {
+                  if (action.placement === "install") return null;
+                  const skillPlacement = action.placement;
+                  return (
+                    <button
+                      type="button"
+                      key={skillPlacement}
+                      className={`arch-card${placement === skillPlacement ? " on" : ""}`}
+                      aria-pressed={placement === skillPlacement}
+                      onClick={() => setPlacement(skillPlacement)}
+                      title={action.title}
+                    >
+                      <span className="arch-name">{action.label}</span>
+                      <span className="arch-note">{action.title}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
             <button className="record-cta" disabled={!providerSettings?.available} onClick={() => void runPlan()}>
               Plan the skill →
             </button>
@@ -1243,9 +1427,11 @@ function SkillBuilderView({
           <div className="status-line">
             <span className="spinner" />
             <span className="status-text">{statusLine || "Working…"}</span>
-            <button className="linky status-cancel" onClick={cancelRun}>
-              Cancel
-            </button>
+            {phase === "planning" && (
+              <button className="linky status-cancel" onClick={cancelRun}>
+                Cancel
+              </button>
+            )}
           </div>
         )}
 
@@ -1313,7 +1499,11 @@ function SkillBuilderView({
                 Approved allowed tools
               </label>
               <p id={`skill-allowed-tools-help-${sessionId}`} className="sb-refine-hint">
-                One exact capability per line. Remove anything the skill should not use; blank means none.
+                {placement === "codex-user" || placement === "codex-repository"
+                  ? "Current Codex Agent Skill metadata does not enforce this field. Keep it blank; incompatible entries are refused during preview."
+                  : plan.architecture === "scout" || plan.architecture === "cowork"
+                    ? "One exact target-supported capability per line. Blank omits allowed-tools and does not restrict the destination's default tools."
+                    : "This portable profile declares no host-specific allowlist. Keep it blank unless the destination documents exact supported entries."}
               </p>
               <textarea
                 id={`skill-allowed-tools-${sessionId}`}
@@ -1326,7 +1516,7 @@ function SkillBuilderView({
                     .map((tool) => tool.trim())
                     .filter(Boolean),
                 })}
-                placeholder={"Read\nBash(git *)"}
+                placeholder="Leave blank unless the selected host documents exact entries"
                 spellCheck={false}
               />
             </div>
@@ -1397,53 +1587,274 @@ function SkillBuilderView({
           </div>
         )}
 
-        {phase === "done" && (
-          <div className="sb-done">
+        {phase === "preview" && preview && (
+          <div className="sb-preview">
+            <div className="sb-preview-head">
+              <div>
+                <span className="eyebrow">Delivery preview</span>
+                <h2 className="sb-title">Review the exact package before applying</h2>
+              </div>
+              <span
+                className={`sb-preview-status ${preview.canApply && preview.previewId ? "ready" : "blocked"}`}
+              >
+                {preview.canApply && preview.previewId ? "Ready to apply" : "Cannot apply"}
+              </span>
+            </div>
+
+            <dl className="sb-preview-facts">
+              <div>
+                <dt>Host</dt>
+                <dd>{preview.hostLabel}</dd>
+              </div>
+              <div>
+                <dt>Scope</dt>
+                <dd>{preview.scopeLabel}</dd>
+              </div>
+              <div>
+                <dt>Placement</dt>
+                <dd>
+                  {skillPlacementLabel(preview.placement)} · <code>{preview.placement}</code>
+                </dd>
+              </div>
+              <div>
+                <dt>Operation</dt>
+                <dd>{previewOperationLabel(preview.operation)}</dd>
+              </div>
+            </dl>
+
+            <div className="sb-preview-section">
+              <span className="eyebrow">Canonical destination</span>
+              <code className="sb-path">{preview.canonicalDestination}</code>
+            </div>
+
+            <div className="sb-preview-section">
+              <span className="eyebrow">Exact files</span>
+              <ul className="sb-package-files">
+                {preview.files.map((file) => (
+                  <li key={file.path}>
+                    <div>
+                      <code>{file.path}</code>
+                      {file.ownedMetadata && <span className="sb-file-note">Ownership metadata</span>}
+                    </div>
+                    <span>{file.bytes.toLocaleString()} bytes</span>
+                    <code className="sb-hash">SHA-256 {file.sha256}</code>
+                  </li>
+                ))}
+              </ul>
+              <p className="sb-fingerprint">
+                Package fingerprint <code>{preview.packageFingerprint}</code>
+              </p>
+            </div>
+
+            <div className="sb-preview-section">
+              <span className="eyebrow">Compatibility</span>
+              <p>
+                <strong>{compatibilityStatusLabel(preview.compatibility)}</strong>{" "}
+                <span>{preview.compatibilityLabel}</span>
+              </p>
+            </div>
+
+            {preview.warnings.length > 0 && (
+              <div className="sb-preview-warning" role="note">
+                <strong>Warnings</strong>
+                <ul>
+                  {preview.warnings.map((warning) => (
+                    <li key={warning}>{warning}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {(!preview.canApply || !preview.previewId) && (
+              <div className="sb-preview-refusal" role="alert">
+                <strong>Delivery refused</strong>
+                <span>
+                  {preview.reason ??
+                    "This destination cannot be applied from the current validated preview."}
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+
+        {phase === "done" && builtSkill && (
+          <div className="sb-done sb-deliveries">
             <div className="sb-check" aria-hidden>
               ✓
             </div>
-            <h2 className="sb-title">
-              {placement === "install" ? placementModel.installDoneTitle : "Skill exported"}
-            </h2>
+            <h2 className="sb-title">Managed skill deliveries</h2>
             <p>
-              <code className="sb-slug">{builtName}</code>{" "}
-              {placement === "install"
-                ? placementModel.installDoneMessage
-                : `is built for ${archLabel(architecture)}. Install it wherever ${archLabel(architecture)} loads skills.`}
+              <code className="sb-slug">{builtSkill.name}</code> was rendered from the reviewed
+              plan. Reveal and removal stay bound to each exact owned delivery.
             </p>
-            {exportedPath && <p className="sb-path">{exportedPath}</p>}
+
+            {builtSkill.deliveries.length === 0 && (
+              <div className="sb-preview-warning" role="note">
+                <strong>No managed deliveries remain.</strong>
+                {builtSkill.exportedPath && (
+                  <>
+                    <span>
+                      This legacy v1 path has no delivery ID. Read-only reveal remains available;
+                      ownership update and removal are unavailable.
+                    </span>
+                    <code className="sb-path">{builtSkill.exportedPath}</code>
+                    <button
+                      type="button"
+                      className="record-cta"
+                      disabled={deliveryBusyId !== null}
+                      onClick={() => void revealLegacyDelivery()}
+                    >
+                      {deliveryBusyId === "legacy" ? "Revealing…" : "Reveal legacy file"}
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+
+            <div className="sb-delivery-list">
+              {builtSkill.deliveries.map((delivery) => (
+                <article className="sb-delivery" key={delivery.id}>
+                  <div className="sb-delivery-head">
+                    <div>
+                      <strong>{skillPlacementLabel(delivery.placement)}</strong>
+                      <span>
+                        {skillHostLabel(delivery.host)} · {skillScopeLabel(delivery.scope)} ·{" "}
+                        <code>{delivery.placement}</code>
+                      </span>
+                    </div>
+                    <span className="sb-compatibility">
+                      {compatibilityStatusLabel(delivery.compatibility)}
+                    </span>
+                  </div>
+                  <code className="sb-path">{delivery.target}</code>
+                  <ul className="sb-package-files compact">
+                    {delivery.files.map((file) => (
+                      <li key={file.path}>
+                        <div>
+                          <code>{file.path}</code>
+                          <span>{file.bytes.toLocaleString()} bytes</span>
+                        </div>
+                        <code className="sb-hash">SHA-256 {file.sha256}</code>
+                      </li>
+                    ))}
+                  </ul>
+                  <p className="sb-fingerprint">
+                    Package fingerprint <code>{delivery.packageFingerprint}</code>
+                  </p>
+
+                  {removeConfirmId === delivery.id ? (
+                    <div className="sb-remove-confirm" role="alert">
+                      <span>
+                        Remove only this exact unchanged owned delivery? Main-process confirmation
+                        and ownership checks still apply.
+                      </span>
+                      <div>
+                        <button
+                          type="button"
+                          className="ghost danger"
+                          disabled={deliveryBusyId === delivery.id}
+                          onClick={() => void removeDelivery(delivery.id)}
+                        >
+                          {deliveryBusyId === delivery.id ? "Removing…" : "Confirm removal"}
+                        </button>
+                        <button
+                          type="button"
+                          className="ghost"
+                          disabled={deliveryBusyId === delivery.id}
+                          onClick={() => setRemoveConfirmId(null)}
+                        >
+                          Keep delivery
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="sb-delivery-actions">
+                      <button
+                        type="button"
+                        className="record-cta"
+                        disabled={deliveryBusyId === delivery.id}
+                        onClick={() => void revealDelivery(delivery.id)}
+                      >
+                        Reveal exact delivery
+                      </button>
+                      <button
+                        type="button"
+                        className="ghost danger"
+                        disabled={deliveryBusyId !== null}
+                        onClick={() => setRemoveConfirmId(delivery.id)}
+                      >
+                        Remove…
+                      </button>
+                    </div>
+                  )}
+                </article>
+              ))}
+            </div>
           </div>
         )}
       </div>
 
       {phase === "plan" && plan && (
         <div className="ws-foot">
-          <span className="foot-status" />
+          <span className="foot-status">
+            Target: {skillPlacementLabel(placement)}
+          </span>
           <div className="ws-foot-actions">
-            {placementModel.actions.map((action) => (
-              <button
-                key={action.placement}
-                className={action.primary ? "record-cta" : "ghost"}
-                onClick={() => void place(action.placement)}
-                title={action.title}
-              >
-                {action.label}
-              </button>
-            ))}
+            <button className="record-cta" onClick={() => void previewDelivery()}>
+              Preview delivery →
+            </button>
           </div>
         </div>
       )}
 
-      {phase === "done" && (
+      {phase === "preview" && preview && (
         <div className="ws-foot">
-          <span className="foot-status">Skill created</span>
+          <span className="foot-status">
+            {preview.canApply && preview.previewId
+              ? "Preview ready for approval"
+              : "Delivery blocked"}
+          </span>
           <div className="ws-foot-actions">
-            {exportedPath && (
-              <button className="record-cta" onClick={() => void window.skillRecorder.revealSkill(sessionId)}>
-                Reveal file
-              </button>
-            )}
+            <button
+              type="button"
+              className="ghost"
+              onClick={() => {
+                setPreview(null);
+                setPhase("plan");
+              }}
+            >
+              Back to reviewed plan
+            </button>
+            <button
+              type="button"
+              className="record-cta"
+              disabled={!preview.canApply || !preview.previewId}
+              onClick={() => void applyPreview()}
+            >
+              Apply reviewed delivery
+            </button>
           </div>
+        </div>
+      )}
+
+      {phase === "done" && builtSkill && (
+        <div className="ws-foot">
+          <span className="foot-status">
+            {builtSkill.deliveries.length} managed{" "}
+            {builtSkill.deliveries.length === 1 ? "delivery" : "deliveries"}
+          </span>
+          {plan && (
+            <div className="ws-foot-actions">
+              <button
+                type="button"
+                className="ghost"
+                disabled={deliveryBusyId !== null}
+                onClick={() => setPhase("plan")}
+              >
+                Return to reviewed plan
+              </button>
+            </div>
+          )}
         </div>
       )}
     </section>

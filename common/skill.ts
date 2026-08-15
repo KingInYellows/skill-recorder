@@ -70,6 +70,81 @@ export const AllowedToolsSchema = z
   .max(128, "A skill may declare at most 128 allowed tools.")
   .transform((tools) => [...new Set(tools)]);
 
+export const SKILL_RENDER_PROFILES = [
+  "portable",
+  "github-copilot",
+  "openai",
+] as const;
+export const SkillRenderProfileSchema = z.enum(SKILL_RENDER_PROFILES);
+export type SkillRenderProfile = z.infer<typeof SkillRenderProfileSchema>;
+
+export const SKILL_PLACEMENTS = [
+  "copilot-user",
+  "codex-user",
+  "codex-repository",
+  "export",
+] as const;
+export const SkillPlacementSchema = z.enum(SKILL_PLACEMENTS);
+export type SkillPlacement = z.infer<typeof SkillPlacementSchema>;
+
+export const SkillHostSchema = z.enum(["github-copilot", "codex", "portable"]);
+export type SkillHost = z.infer<typeof SkillHostSchema>;
+export const SkillScopeSchema = z.enum(["user", "repository", "export"]);
+export type SkillScope = z.infer<typeof SkillScopeSchema>;
+export const SkillCompatibilityStatusSchema = z.enum([
+  "verified",
+  "expected",
+  "manual-gate",
+]);
+export type SkillCompatibilityStatus = z.infer<typeof SkillCompatibilityStatusSchema>;
+
+export const SkillDeliveryFileSchema = z.object({
+  path: z.enum(["SKILL.md", "agents/openai.yaml"]),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/u),
+  bytes: z.number().int().nonnegative(),
+});
+export type SkillDeliveryFile = z.infer<typeof SkillDeliveryFileSchema>;
+
+export const SkillDeliverySchema = z.object({
+  id: z.string().regex(/^[a-f0-9]{64}$/u),
+  slug: z.string().min(1).max(60).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/u),
+  placement: SkillPlacementSchema,
+  host: SkillHostSchema,
+  scope: SkillScopeSchema,
+  root: z.string().min(1).max(32_768),
+  target: z.string().min(1).max(32_768),
+  files: z.array(SkillDeliveryFileSchema).min(1).max(2),
+  packageFingerprint: z.string().regex(/^[a-f0-9]{64}$/u),
+  compatibility: SkillCompatibilityStatusSchema,
+  createdAt: z.number(),
+});
+export type SkillDelivery = z.infer<typeof SkillDeliverySchema>;
+
+export const MAX_SKILL_DELIVERIES = 64;
+
+const FOREIGN_HOST_TOOL_PATTERNS = [
+  /^(?:Bash|Read|Write|Edit|Grep|Glob|WebFetch|WebSearch)(?:\b|\()/iu,
+  /^(?:workiq|browser|m365|outlook|teams|sharepoint|onedrive|copilot|scout|cowork|core)[_./:-]/iu,
+] as const;
+
+/**
+ * Codex and ChatGPT consume the Agent Skills format, but current OpenAI host
+ * documentation does not define `allowed-tools` as an enforcement boundary.
+ * Known foreign-host tool identifiers therefore fail closed for OpenAI-targeted
+ * packages instead of being copied into instructions that cannot honor them.
+ */
+export function isForeignHostToolName(tool: string): boolean {
+  const value = tool.trim();
+  return value.length > 0 && FOREIGN_HOST_TOOL_PATTERNS.some((pattern) => pattern.test(value));
+}
+
+export class UnsupportedSkillCapabilityError extends Error {
+  constructor() {
+    super("The reviewed capability set is not compatible with the selected skill host.");
+    this.name = "UnsupportedSkillCapabilityError";
+  }
+}
+
 /** Validate, trim, and deterministically deduplicate capability tokens. */
 export function normalizeAllowedTools(tools: readonly string[]): string[] {
   return AllowedToolsSchema.parse([...tools]);
@@ -120,7 +195,9 @@ export const SkillPlanSchema = z.preprocess(
   /** Human-friendly title, e.g. "Submit expense records". */
   title: z.string().max(512),
   /** Trigger-oriented description (becomes the SKILL.md `description`). */
-  description: z.string().max(4_096),
+  description: z.string().max(1_024).refine((text) => text.trim().length > 0, {
+    message: "Skill description must not be empty.",
+  }),
   /** Plain-language summary of what the skill does. */
   summary: z.string().max(8_192).default(""),
   /** How the recorded specifics are generalized (the loop/collection insight). */
@@ -143,7 +220,9 @@ export const SkillSubmissionSchema = z.object({
   /** kebab-case skill id. */
   name: z.string().max(256).transform(slugifySkillName),
   /** SKILL.md `description` (trigger keywords). */
-  description: z.string().max(4_096),
+  description: z.string().max(1_024).refine((text) => text.trim().length > 0, {
+    message: "Skill description must not be empty.",
+  }),
   /** `allowed-tools` frontmatter patterns. */
   allowedTools: AllowedToolsSchema.default([]),
   /** The markdown instructions body (everything after the frontmatter). */
@@ -210,13 +289,27 @@ export function planToSkillSubmission(planInput: SkillPlan): SkillSubmission {
   });
 }
 
+/** Validate host-specific capability truthfulness before rendering a package. */
+export function assertSkillPlanCompatibleWithProfile(
+  planInput: SkillPlan,
+  profile: SkillRenderProfile,
+): SkillPlan {
+  const plan = SkillPlanSchema.parse(planInput);
+  if (profile !== "openai") return plan;
+  if (plan.allowedTools.length > 0) throw new UnsupportedSkillCapabilityError();
+  if (plan.steps.some((step) => isForeignHostToolName(step.tool))) {
+    throw new UnsupportedSkillCapabilityError();
+  }
+  return plan;
+}
+
 /** The full, persisted result of a build for a session. */
 export const BuiltSkillSchema = z.object({
   version: z.literal(1),
   sessionId: z.string().max(128),
   architecture: SkillArchitecture,
   name: z.string().max(60),
-  description: z.string().max(4_096),
+  description: z.string().max(1_024),
   allowedTools: AllowedToolsSchema.default([]),
   /** The markdown instructions body. */
   body: z.string().max(1024 * 1024),
@@ -224,6 +317,8 @@ export const BuiltSkillSchema = z.object({
   values: z.array(ValueSchema).max(64).default([]),
   /** The plan the skill was built from (for the UI / re-export). */
   plan: SkillPlanSchema.nullable().default(null),
+  /** Exact owned placements. Legacy records may have only `exportedPath`. */
+  deliveries: z.array(SkillDeliverySchema).max(MAX_SKILL_DELIVERIES).default([]),
   createdAt: z.number(),
   /** Absolute path of the exported SKILL.md, once exported. */
   exportedPath: z.string().optional(),
@@ -233,13 +328,19 @@ export type BuiltSkill = z.infer<typeof BuiltSkillSchema>;
 
 /** Coerce arbitrary text into a safe kebab-case skill name Scout will accept. */
 export function slugifySkillName(raw: string): string {
-  const slug = raw
+  let slug = raw
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 60)
     .replace(/-+$/g, "");
-  return slug || "recorded-skill";
+  if (!slug) slug = "recorded-skill";
+  // Windows reserves these names even when an extension is present. Normalize
+  // during review so the displayed/approved name still matches its directory.
+  if (/^(?:con|prn|aux|nul|clock\$|com[1-9]|lpt[1-9])$/iu.test(slug)) {
+    slug = `${slug}-skill`;
+  }
+  return slug;
 }
 
 /** Build a full BuiltSkill from an agent submission + engine-managed fields. */
@@ -270,18 +371,129 @@ export function toBuiltSkill(
  * The description is emitted as a double-quoted scalar so colons/commas in it never
  * break the YAML.
  */
-export function renderSkillMarkdown(skill: BuiltSkill): string {
+export interface RenderSkillMarkdownOptions {
+  profile?: SkillRenderProfile;
+  compatibility?: string;
+}
+
+export function renderSkillMarkdown(
+  skill: BuiltSkill,
+  options: RenderSkillMarkdownOptions = {},
+): string {
+  const profile = options.profile ?? "portable";
+  SkillRenderProfileSchema.parse(profile);
   const lines: string[] = ["---", `name: ${slugifySkillName(skill.name)}`];
   // JSON.stringify yields a valid YAML double-quoted scalar for normal text.
   lines.push(`description: ${JSON.stringify(renderValues(skill.description, skill.values).trim())}`);
+  if (options.compatibility?.trim()) {
+    const compatibility = options.compatibility.trim();
+    if (compatibility.length > 500) {
+      throw new Error("Skill compatibility metadata must be at most 500 characters.");
+    }
+    lines.push(`compatibility: ${JSON.stringify(compatibility)}`);
+  }
   const tools = normalizeAllowedTools(skill.allowedTools);
   if (tools.length) {
-    lines.push("allowed-tools:");
-    // JSON strings are valid YAML double-quoted scalars and prevent a valid
-    // capability token from changing the frontmatter structure.
-    for (const t of tools) lines.push(`  - ${JSON.stringify(t)}`);
+    if (profile === "openai") throw new UnsupportedSkillCapabilityError();
+    if (profile === "github-copilot") {
+      // GitHub Copilot documents either a scalar or YAML array. Preserve each
+      // reviewed capability exactly so scoped expressions remain unambiguous.
+      lines.push("allowed-tools:");
+      for (const tool of tools) lines.push(`  - ${JSON.stringify(tool)}`);
+    } else {
+      // The open Agent Skills specification defines this experimental field as
+      // one space-separated scalar. It remains metadata, not a sandbox claim.
+      lines.push(`allowed-tools: ${JSON.stringify(tools.join(" "))}`);
+    }
   }
   lines.push("---", "");
   lines.push(renderValues(skill.body, skill.values).trim(), "");
   return lines.join("\n");
+}
+
+export interface RenderedSkillPackageFile {
+  path: "SKILL.md" | "agents/openai.yaml";
+  content: string;
+}
+
+export interface RenderSkillPackageOptions extends RenderSkillMarkdownOptions {
+  includeOpenAiMetadata?: boolean;
+}
+
+function shortenedDescription(text: string): string {
+  const value = text.trim();
+  return value.length <= 160 ? value : `${value.slice(0, 159).trimEnd()}…`;
+}
+
+/** Deterministic ChatGPT desktop presentation and invocation metadata. */
+export function renderOpenAiSkillMetadata(skill: BuiltSkill): string {
+  const title = skill.plan?.title.trim() || skill.name;
+  const description = shortenedDescription(renderValues(skill.description, skill.values));
+  return [
+    "interface:",
+    `  display_name: ${JSON.stringify(title)}`,
+    `  short_description: ${JSON.stringify(description)}`,
+    "policy:",
+    "  allow_implicit_invocation: true",
+    "",
+  ].join("\n");
+}
+
+/** Render the complete reviewed package in a stable path order. */
+export function renderSkillPackage(
+  skill: BuiltSkill,
+  options: RenderSkillPackageOptions = {},
+): RenderedSkillPackageFile[] {
+  const profile = options.profile ?? "portable";
+  if (skill.plan) assertSkillPlanCompatibleWithProfile(skill.plan, profile);
+  const files: RenderedSkillPackageFile[] = [
+    { path: "SKILL.md", content: renderSkillMarkdown(skill, options) },
+  ];
+  if (options.includeOpenAiMetadata) {
+    files.push({ path: "agents/openai.yaml", content: renderOpenAiSkillMetadata(skill) });
+  }
+  return files;
+}
+
+/**
+ * Validate the whole in-memory package before any filesystem operation. This is
+ * intentionally strict about the renderer-owned file set and exact deterministic
+ * bytes; arbitrary frontmatter or extra files never reach a placement writer.
+ */
+export function assertValidRenderedSkillPackage(
+  skill: BuiltSkill,
+  files: readonly RenderedSkillPackageFile[],
+  options: RenderSkillPackageOptions = {},
+): void {
+  const expected = renderSkillPackage(skill, options);
+  if (files.length !== expected.length) throw new Error("The rendered skill package is invalid.");
+  for (let index = 0; index < expected.length; index += 1) {
+    const actual = files[index];
+    const wanted = expected[index];
+    if (actual.path !== wanted.path || actual.content !== wanted.content) {
+      throw new Error("The rendered skill package is invalid.");
+    }
+    if (!actual.content || actual.content.includes("\u0000") || actual.content.includes("\r")) {
+      throw new Error("The rendered skill package is invalid.");
+    }
+  }
+
+  const markdown = expected[0].content;
+  const frontmatterEnd = markdown.indexOf("\n---\n", 4);
+  if (!markdown.startsWith("---\n") || frontmatterEnd < 0) {
+    throw new Error("The rendered skill package is invalid.");
+  }
+  const topLevelKeys = markdown
+    .slice(4, frontmatterEnd)
+    .split("\n")
+    .filter((line) => line && !/^\s/u.test(line))
+    .map((line) => line.slice(0, line.indexOf(":")));
+  const supported = new Set(["name", "description", "compatibility", "allowed-tools"]);
+  if (
+    !topLevelKeys.includes("name") ||
+    !topLevelKeys.includes("description") ||
+    topLevelKeys.some((key) => !supported.has(key))
+  ) {
+    throw new Error("The rendered skill package is invalid.");
+  }
 }

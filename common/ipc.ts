@@ -8,9 +8,14 @@ import type { ScreenSource } from "./screen";
 import type { SensitiveReport } from "./sensitive";
 import {
   SkillArchitecture,
+  SkillPlacementSchema,
+  SkillPlanSchema,
   type BuiltSkill,
+  type SkillCompatibilityStatus,
+  type SkillHost,
   type SkillPlan,
-  type TargetPlacement,
+  type SkillPlacement as SkillDestination,
+  type SkillScope,
 } from "./skill";
 import type { RecorderState } from "./types";
 import type {
@@ -218,8 +223,10 @@ export interface SkillBuildProgress {
 export const SkillBuildInputSchema = z
   .object({
     sessionId: z.string().min(1).max(128),
-    /** Target architecture (Scout or Cowork). */
+    /** Target architecture. */
     architecture: SkillArchitecture,
+    /** Concrete destination chosen before planning. */
+    placement: SkillPlacementSchema,
     /** Natural-language refinement for the current plan; omit for the first pass. */
     feedback: z.string().max(65_536).optional(),
   })
@@ -238,7 +245,75 @@ export interface SkillPlanResult {
  * - **install** — write it into the target agent's live skills folder (Scout auto-loads it).
  * - **export** — download it to a folder the user picks (the only option for Cowork).
  */
-export type SkillPlacement = TargetPlacement;
+export type SkillPlacement = SkillDestination;
+
+/** Renderer request for a read-only, main-process-owned package preview. */
+export const SkillPreviewRequestSchema = z
+  .object({
+    sessionId: z.string().min(1).max(128),
+    plan: SkillPlanSchema,
+    placement: SkillPlacementSchema,
+  })
+  .strict();
+export type SkillPreviewRequest = z.infer<typeof SkillPreviewRequestSchema>;
+
+export interface SkillPreviewFile {
+  path: "SKILL.md" | "agents/openai.yaml" | ".skill-recorder-owner.json";
+  sha256: string;
+  bytes: number;
+  ownedMetadata?: boolean;
+}
+
+export interface SkillPlacementPreview {
+  previewId?: string;
+  placement: SkillPlacement;
+  host: SkillHost;
+  scope: SkillScope;
+  hostLabel: string;
+  scopeLabel: string;
+  canonicalDestination: string;
+  operation: "new-install" | "owned-update" | "collision" | "refusal";
+  canApply: boolean;
+  files: SkillPreviewFile[];
+  packageFingerprint: string;
+  compatibility: SkillCompatibilityStatus;
+  compatibilityLabel: string;
+  warnings: string[];
+  reason?: string;
+}
+
+export interface SkillPreviewResult {
+  ok: boolean;
+  preview?: SkillPlacementPreview;
+  canceled?: boolean;
+  error?: string;
+}
+
+export const SkillApplyRequestSchema = z
+  .object({
+    sessionId: z.string().min(1).max(128),
+    previewId: z.string().uuid(),
+  })
+  .strict();
+export type SkillApplyRequest = z.infer<typeof SkillApplyRequestSchema>;
+
+/** Reveal one exact delivery, or the read-only legacy v1 path when no id exists. */
+export const SkillRevealRequestSchema = z
+  .object({
+    sessionId: z.string().min(1).max(128),
+    deliveryId: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
+  })
+  .strict();
+export type SkillRevealRequest = z.infer<typeof SkillRevealRequestSchema>;
+
+/** Mutation requests always require an exact persisted delivery id. */
+export const SkillDeliveryRequestSchema = z
+  .object({
+    sessionId: z.string().min(1).max(128),
+    deliveryId: z.string().regex(/^[a-f0-9]{64}$/u),
+  })
+  .strict();
+export type SkillDeliveryRequest = z.infer<typeof SkillDeliveryRequestSchema>;
 
 /** Result of finalizing + placing a skill. */
 export interface SkillCreateResult {
@@ -315,6 +390,12 @@ export interface StartOptions {
 export interface StopResult {
   ok: boolean;
   sessionId?: string;
+  error?: string;
+}
+
+export interface SkillRemoveResult {
+  ok: boolean;
+  skill?: BuiltSkill;
   error?: string;
 }
 
@@ -501,10 +582,12 @@ export const IPC = {
   deleteSession: "sessions:delete",
   exportDebugBundle: "sessions:export-debug",
   buildSkill: "skill:build",
+  previewSkill: "skill:preview",
   createSkill: "skill:create",
   getSkill: "skill:get",
   cancelSkill: "skill:cancel",
   revealSkill: "skill:reveal",
+  removeSkill: "skill:remove",
   skillProgress: "skill:progress",
   buildAutomation: "automation:build",
   createAutomation: "automation:create",
@@ -606,20 +689,21 @@ export interface SkillRecorderApi {
    */
   buildSkill(input: SkillBuildInput): Promise<SkillPlanResult>;
   /**
-   * Finalize the (user-edited) skill plan and place its SKILL.md. The edited plan the
-   * user sees is authoritative — the body is written from exactly these values and steps.
-   * `placement` picks the destination: `"install"` writes into the target agent's live
-   * skills folder (Scout); `"export"` prompts for a folder and downloads it there (the
-   * only option for Cowork). Defaults to `"install"`.
+   * Render, validate, and inspect an exact package without writing it. Repository and
+   * export paths are chosen by a native main-process dialog and never accepted from the
+   * renderer. A successful preview carries an opaque, short-lived apply token.
    */
-  createSkill(sessionId: string, plan: SkillPlan, placement?: SkillPlacement): Promise<SkillCreateResult>;
+  previewSkill(input: SkillPreviewRequest): Promise<SkillPreviewResult>;
+  /** Apply only a previously validated preview after main-process confirmation. */
+  createSkill(input: SkillApplyRequest): Promise<SkillCreateResult>;
   /** Load a previously built skill for a session, if any. */
   getSkill(sessionId: string): Promise<BuiltSkill | null>;
   /** Abort an in-flight build. */
   cancelSkill(sessionId: string): Promise<{ ok: boolean }>;
-  /** Reveal an exported SKILL.md in the OS file manager. */
-  /** Reveal a session's exported SKILL.md in the OS file manager. */
-  revealSkill(sessionId: string): Promise<{ ok: boolean }>;
+  /** Reveal an exact delivery, or a legacy v1 artifact through its read-only validator. */
+  revealSkill(input: SkillRevealRequest): Promise<{ ok: boolean; error?: string }>;
+  /** Remove an exact, unchanged owned delivery; drift or extra files are refused. */
+  removeSkill(input: SkillDeliveryRequest): Promise<SkillRemoveResult>;
   onSkillProgress(cb: (progress: SkillBuildProgress) => void): () => void;
   /**
    * Propose (or refine) an automation from a recording's analysis. Pass `feedback`

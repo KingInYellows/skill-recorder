@@ -14,6 +14,7 @@ import {
 import agentSkillCatalogueProvider from "./catalogues/agent-skill-catalogue";
 import coworkCatalogueProvider from "./catalogues/cowork-catalogue";
 import scoutCatalogueProvider from "./catalogues/scout-catalogue";
+import { SKILL_BUILDER_INSTRUCTIONS } from "../skillbuilder/instructions";
 
 const scoutProvider = defineCatalogueProvider({
   architecture: "scout",
@@ -203,9 +204,25 @@ test("real providers preserve versions, content, and the support matrix", () => 
   );
 
   const agentSkillSkill = registry.requireCatalogue("agent-skill", "skill");
-  assert.equal(agentSkillSkill.version, "2026-08-06");
+  assert.equal(agentSkillSkill.version, "2026-08-14");
   assert.equal(
     sha256(agentSkillSkill.content),
-    "27cb863efb3fe973d3b7d4e24359cf5297c1b30fdbc29c073878b57a6d5d8810",
+    "ef53327639bc34798e5cada294f8945262eab7f7acadc7001edffd237d830541",
+  );
+});
+
+test("generic Agent Skill planning stays host-neutral", () => {
+  const combinedPrompt =
+    `${SKILL_BUILDER_INSTRUCTIONS}\n\n${agentSkillCatalogueProvider.skill.content}`;
+
+  assert.doesNotMatch(
+    combinedPrompt,
+    /\b(?:workiq|scout|cowork|read|write|grep|glob|browser)\b|bash\s*\(/i,
+  );
+  assert.match(combinedPrompt, /plain capability description/);
+  assert.match(combinedPrompt, /Set `allowedTools` to `\[\]` unless/);
+  assert.match(
+    agentSkillCatalogueProvider.skill.content,
+    /Set `allowedTools` to `\[\]`\./,
   );
 });

@@ -4,7 +4,13 @@ export const BUILD_KINDS = ["skill", "automation"] as const;
 export const BuildKind = z.enum(BUILD_KINDS);
 export type BuildKind = z.infer<typeof BuildKind>;
 
-export const TARGET_PLACEMENTS = ["install", "export"] as const;
+export const TARGET_PLACEMENTS = [
+  "copilot-user",
+  "codex-user",
+  "codex-repository",
+  "export",
+  "install",
+] as const;
 export type TargetPlacement = (typeof TARGET_PLACEMENTS)[number];
 
 export interface ArchitectureTargetDefinition {
@@ -65,6 +71,21 @@ export function defineArchitectures<
 
       const placements = new Set<TargetPlacement>();
       for (const placement of target.placements) {
+        if (placement === "install" && target.kind !== "automation") {
+          throw new Error(
+            `Architecture "${definition.id}" target "${target.kind}" may use legacy placement "install" only for automations.`,
+          );
+        }
+        if (
+          target.kind !== "skill" &&
+          (placement === "copilot-user" ||
+            placement === "codex-user" ||
+            placement === "codex-repository")
+        ) {
+          throw new Error(
+            `Architecture "${definition.id}" target "${target.kind}" may use skill placement "${placement}" only for skills.`,
+          );
+        }
         if (placements.has(placement)) {
           throw new Error(
             `Architecture "${definition.id}" target "${target.kind}" declares placement "${placement}" more than once.`,
@@ -83,14 +104,17 @@ export const ARCHITECTURE_MANIFEST = defineArchitectures([
     id: "scout",
     label: "Scout",
     installTargetLabel: "Scout",
-    note: "Microsoft Scout: native WorkIQ, browser, files, and built-in skills.",
+    note:
+      "Microsoft Scout skills can be installed for the GitHub Copilot user or exported; " +
+      "Scout automations retain their existing install flow.",
     targets: [
       {
         kind: "skill",
         label: "Scout skill",
         enabled: true,
-        note: "An on-demand skill Scout runs when its description matches the task.",
-        placements: ["install", "export"],
+        note:
+          "An on-demand Scout skill for GitHub Copilot user installation or portable export.",
+        placements: ["copilot-user", "export"],
       },
       {
         kind: "automation",
@@ -113,7 +137,8 @@ export const ARCHITECTURE_MANIFEST = defineArchitectures([
         kind: "skill",
         label: "Cowork skill",
         enabled: true,
-        note: "An on-demand skill for Microsoft 365 Copilot (Cowork) you export and install.",
+        note:
+          "An on-demand skill package for Microsoft 365 Copilot (Cowork), delivered as an export for manual installation.",
         placements: ["export"],
       },
     ],
@@ -121,18 +146,19 @@ export const ARCHITECTURE_MANIFEST = defineArchitectures([
   {
     id: "agent-skill",
     label: "Agent skill",
-    // Export-only, so this label is never surfaced; kept non-blank for the manifest
-    // invariant and as a sensible fallback if the target ever gains an install path.
-    installTargetLabel: "your agent",
-    note: "Any skill-capable agent. Not tuned to specific tools. You verify it can perform the tasks.",
+    // Explicit placements supply their own destination labels. Keep this non-blank
+    // fallback for the manifest invariant and any legacy consumer.
+    installTargetLabel: "Codex",
+    note:
+      "A portable Agent Skill package for Codex user or repository placement, with export available for other compatible hosts.",
     targets: [
       {
         kind: "skill",
         label: "Agent skill",
         enabled: true,
         note:
-          "Any skill-capable agent. Not tuned to specific tools. You verify it can perform the tasks.",
-        placements: ["export"],
+          "Install for one Codex user, install in a selected Codex repository, or export the portable package.",
+        placements: ["codex-user", "codex-repository", "export"],
       },
     ],
   },

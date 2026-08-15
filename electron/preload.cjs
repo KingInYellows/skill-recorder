@@ -43,10 +43,12 @@ const IPC = {
   deleteSession: "sessions:delete",
   exportDebugBundle: "sessions:export-debug",
   buildSkill: "skill:build",
+  previewSkill: "skill:preview",
   createSkill: "skill:create",
   getSkill: "skill:get",
   cancelSkill: "skill:cancel",
   revealSkill: "skill:reveal",
+  removeSkill: "skill:remove",
   skillProgress: "skill:progress",
   buildAutomation: "automation:build",
   createAutomation: "automation:create",
@@ -150,10 +152,12 @@ contextBridge.exposeInMainWorld("skillRecorder", {
   deleteSession: (sessionId) => ipcRenderer.invoke(IPC.deleteSession, sessionId),
   exportDebugBundle: (sessionId) => ipcRenderer.invoke(IPC.exportDebugBundle, sessionId),
   buildSkill: (input) => ipcRenderer.invoke(IPC.buildSkill, input),
-  createSkill: (sessionId, plan, placement) => ipcRenderer.invoke(IPC.createSkill, sessionId, plan, placement),
+  previewSkill: (input) => ipcRenderer.invoke(IPC.previewSkill, input),
+  createSkill: (input) => ipcRenderer.invoke(IPC.createSkill, input),
   getSkill: (sessionId) => ipcRenderer.invoke(IPC.getSkill, sessionId),
   cancelSkill: (sessionId) => ipcRenderer.invoke(IPC.cancelSkill, sessionId),
-  revealSkill: (sessionId) => ipcRenderer.invoke(IPC.revealSkill, sessionId),
+  revealSkill: (input) => ipcRenderer.invoke(IPC.revealSkill, input),
+  removeSkill: (input) => ipcRenderer.invoke(IPC.removeSkill, input),
   onSkillProgress: (cb) => {
     const listener = (_event, progress) => cb(progress);
     ipcRenderer.on(IPC.skillProgress, listener);

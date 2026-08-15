@@ -3,14 +3,19 @@ import test from "node:test";
 
 import {
   AllowedToolsSchema,
+  assertSkillPlanCompatibleWithProfile,
+  assertValidRenderedSkillPackage,
   enforceApprovedAllowedTools,
   normalizeAllowedTools,
   planToSkillSubmission,
   renderSkillBodyFromPlan,
   renderSkillMarkdown,
+  renderSkillPackage,
   SkillPlanSchema,
+  slugifySkillName,
   toBuiltSkill,
   UnauthorizedAllowedToolsError,
+  UnsupportedSkillCapabilityError,
 } from "./skill";
 
 const basePlan = SkillPlanSchema.parse({
@@ -144,7 +149,7 @@ test("YAML metacharacters, controls, and malformed scopes are rejected", () => {
   }
 });
 
-test("rendered frontmatter quotes every allowed-tool scalar", () => {
+test("GitHub Copilot frontmatter quotes every allowed-tool list item", () => {
   const built = toBuiltSkill(
     "20260814-120000-abcdef12",
     "agent-skill",
@@ -156,9 +161,169 @@ test("rendered frontmatter quotes every allowed-tool scalar", () => {
     },
     basePlan,
   );
-  const markdown = renderSkillMarkdown(built);
+  const markdown = renderSkillMarkdown(built, { profile: "github-copilot" });
   assert.match(markdown, /^---\nname: safe-skill\n/);
   assert.match(markdown, /description: "A description: with YAML punctuation, safely quoted"/);
   assert.match(markdown, /allowed-tools:\n  - "Read"\n  - "Bash\(git \*\)"\n---\n/);
   assert.doesNotMatch(markdown, /\n  - Read\n/);
+});
+
+test("the OpenAI package is deterministic and contains only SKILL.md plus agents/openai.yaml", () => {
+  const plan = SkillPlanSchema.parse({
+    architecture: "agent-skill",
+    name: "review-repository-changes",
+    title: "Review repository changes",
+    description: "Review repository changes and summarize the evidence in order.",
+    summary: "Inspect a repository without changing it.",
+    generalization: "Apply the same review to any selected repository.",
+    steps: [
+      {
+        kind: "calculation",
+        title: "Inspect changes",
+        text: "Inspect the selected repository changes and summarize the evidence.",
+        tool: "",
+      },
+    ],
+    allowedTools: [],
+  });
+  const built = toBuiltSkill(
+    "20260814-120001-abcdef12",
+    plan.architecture,
+    planToSkillSubmission(plan),
+    plan,
+  );
+  const options = { profile: "openai", includeOpenAiMetadata: true } as const;
+
+  const first = renderSkillPackage(built, options);
+  const second = renderSkillPackage(built, options);
+
+  assert.deepEqual(first, second);
+  assert.deepEqual(first.map(({ path }) => path), ["SKILL.md", "agents/openai.yaml"]);
+  assert.match(first[0].content, /^---\nname: review-repository-changes\n/);
+  assert.doesNotMatch(first[0].content, /^allowed-tools:/m);
+  assert.equal(
+    first[1].content,
+    [
+      "interface:",
+      '  display_name: "Review repository changes"',
+      '  short_description: "Review repository changes and summarize the evidence in order."',
+      "policy:",
+      "  allow_implicit_invocation: true",
+      "",
+    ].join("\n"),
+  );
+  assert.doesNotThrow(() => assertValidRenderedSkillPackage(built, first, options));
+
+  const tampered = first.map((file) => ({ ...file }));
+  tampered[0].content += "unreviewed bytes\n";
+  assert.throws(
+    () => assertValidRenderedSkillPackage(built, tampered, options),
+    /rendered skill package is invalid/i,
+  );
+  assert.throws(
+    () => assertValidRenderedSkillPackage(built, [...first].reverse(), options),
+    /rendered skill package is invalid/i,
+  );
+});
+
+test("OpenAI rendering rejects unsupported allowed-tools instead of silently dropping them", () => {
+  const plan = SkillPlanSchema.parse({
+    ...basePlan,
+    steps: [
+      {
+        kind: "calculation",
+        title: "Inspect changes",
+        text: "Inspect repository changes.",
+        tool: "",
+      },
+    ],
+  });
+  const built = toBuiltSkill(
+    "20260814-120002-abcdef12",
+    plan.architecture,
+    planToSkillSubmission(plan),
+    plan,
+  );
+
+  assert.throws(
+    () => renderSkillPackage(built, { profile: "openai", includeOpenAiMetadata: true }),
+    UnsupportedSkillCapabilityError,
+  );
+});
+
+test("OpenAI compatibility and package validation reject foreign-host tool names", () => {
+  for (const tool of [
+    "Read",
+    "Bash(git *)",
+    "workiq_search_chats",
+    "browser_click",
+    "outlook/ListMessages",
+  ]) {
+    const plan = SkillPlanSchema.parse({
+      architecture: "agent-skill",
+      name: "foreign-tool-check",
+      title: "Foreign tool check",
+      description: "Inspect a selected repository and summarize its changes.",
+      steps: [
+        {
+          kind: "calculation",
+          title: "Inspect changes",
+          text: "Inspect repository changes.",
+          tool,
+        },
+      ],
+      allowedTools: [],
+    });
+    const built = toBuiltSkill(
+      "20260814-120003-abcdef12",
+      plan.architecture,
+      planToSkillSubmission(plan),
+      plan,
+    );
+    const options = { profile: "openai", includeOpenAiMetadata: true } as const;
+    // Construct the bytes under the permissive portable profile so both the
+    // OpenAI renderer and the complete-package validator independently see the
+    // same reviewed foreign-tool payload at their own boundary.
+    const rendered = renderSkillPackage(built, {
+      profile: "portable",
+      includeOpenAiMetadata: true,
+    });
+
+    assert.throws(
+      () => assertSkillPlanCompatibleWithProfile(plan, "openai"),
+      UnsupportedSkillCapabilityError,
+      tool,
+    );
+    assert.throws(
+      () => renderSkillPackage(built, options),
+      UnsupportedSkillCapabilityError,
+      tool,
+    );
+    assert.throws(
+      () => assertValidRenderedSkillPackage(built, rendered, options),
+      UnsupportedSkillCapabilityError,
+      tool,
+    );
+  }
+});
+
+test("skill names never resolve to Windows reserved device names", () => {
+  const reserved = /^(?:con|prn|aux|nul|clock\$|com[1-9]|lpt[1-9])$/iu;
+  for (const raw of [
+    "CON",
+    "prn",
+    "Aux",
+    "NUL",
+    "COM1",
+    "com9",
+    "LPT1",
+    "lpt9",
+    "CLOCK$",
+  ]) {
+    const slug = slugifySkillName(raw);
+    assert.equal(reserved.test(slug), false, `${raw} became reserved slug ${slug}`);
+    assert.match(slug, /^[a-z0-9]+(?:-[a-z0-9]+)*$/u);
+  }
+  assert.equal(slugifySkillName("CON"), "con-skill");
+  assert.equal(slugifySkillName("LPT9"), "lpt9-skill");
 });
