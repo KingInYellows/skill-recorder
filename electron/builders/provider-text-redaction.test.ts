@@ -169,7 +169,7 @@ test("mandatory provider text scan failures block before any builder runtime is 
   assert.equal(runtime.sessions.length, 0);
   await assert.rejects(
     builder.build(
-      { sessionId: "scan-failure", architecture: "agent-skill" },
+      { sessionId: "scan-failure", architecture: "agent-skill", placement: "export" },
       undefined as never,
     ),
     /text redaction is required/,
@@ -239,6 +239,7 @@ test("Skill planning, refinement, and creation never return raw captured text", 
   const sessionsRoot = path.join(root, "sessions");
   const exportRoot = path.join(root, "exports");
   mkdirSync(sessionsRoot);
+  mkdirSync(exportRoot);
   const previousSessions = process.env.SKILL_RECORDER_SESSIONS_DIR;
   process.env.SKILL_RECORDER_SESSIONS_DIR = sessionsRoot;
   t.after(() => {
@@ -272,25 +273,39 @@ test("Skill planning, refinement, and creation never return raw captured text", 
       ] },
     ],
   }]);
-  const builder = new SkillBuilder(() => undefined, runtime);
+  const builder = new SkillBuilder(() => undefined, runtime, {
+    placementEnvironment: { platform: process.platform, homeDir: root },
+    // This test isolates provider-bound masking. Package-secret behavior has
+    // dedicated production-scanner coverage in provider-workflows.integration.
+    scanPackage: async () => undefined,
+  });
 
   await builder.build(
-    { sessionId, architecture: "agent-skill" },
+    { sessionId, architecture: "agent-skill", placement: "export" },
     (await freshProtection(sessionId)).redactText,
   );
   const refined = await builder.build(
-    { sessionId, architecture: "agent-skill", feedback: "Keep it generic." },
+    {
+      sessionId,
+      architecture: "agent-skill",
+      placement: "export",
+      feedback: "Keep it generic.",
+    },
     (await freshProtection(sessionId)).redactText,
   );
-  await builder.create(
+  const preview = await builder.preview(
     sessionId,
     refined,
-    { kind: "export", dir: exportRoot },
+    { placement: "export", exportDir: exportRoot },
   );
+  assert.equal(preview.canApply, true);
+  assert.ok(preview.previewId);
+  assert.ok(builder.claimPreviewForConfirmation(sessionId, preview.previewId));
+  await builder.apply(sessionId, preview.previewId);
 
   assert.equal(runtime.sessions.length, 1, "refine should retain one protected session");
-  assert.equal(runtime.sessions[0].prompts.length, 2, "create must not invoke the provider");
-  assert.equal(runtime.sessions[0].disposed, true, "create releases the planning session");
+  assert.equal(runtime.sessions[0].prompts.length, 2, "preview/apply must not invoke the provider");
+  assert.equal(runtime.sessions[0].disposed, true, "apply releases the planning session");
   assertNoCanaries(runtime.sessions[0].toolResults, "Skill Builder tool results");
   await builder.dispose();
 });

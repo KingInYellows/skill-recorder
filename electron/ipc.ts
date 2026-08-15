@@ -23,21 +23,29 @@ import type {
   NarrationActionResult,
   ScreenSettingsResult,
   SessionCounts,
+  SkillApplyRequest,
   SkillBuildInput,
   SkillCreateResult,
-  SkillPlacement,
+  SkillDeliveryRequest,
   SkillPlanResult,
+  SkillPreviewRequest,
+  SkillPreviewResult,
+  SkillRevealRequest,
+  SkillRemoveResult,
 } from "../common/ipc";
 import {
   AnalysisFeedbackInputSchema,
   AutomationBuildInputSchema,
   IPC,
+  SkillApplyRequestSchema,
   SkillBuildInputSchema,
+  SkillDeliveryRequestSchema,
+  SkillPreviewRequestSchema,
+  SkillRevealRequestSchema,
 } from "../common/ipc";
 import type { AutomationPlan } from "../common/automation";
 import type { NarrationLanguage } from "../common/narration";
 import type { SensitiveReport } from "../common/sensitive";
-import type { SkillPlan } from "../common/skill";
 import {
   assertPersistedAutomationRevealTarget,
   AutomationBuilder,
@@ -73,9 +81,10 @@ import {
 import {
   assertPersistedSkillRevealTarget,
   loadPersistedSkill,
+  renderSkillNativeConfirmationDetail,
   SkillBuilder,
-  type SkillTarget,
 } from "./skillbuilder/builder";
+import type { SkillPlacementSelection } from "./skillbuilder/placement-target";
 
 const log = createLogger("IPC");
 
@@ -518,47 +527,109 @@ export function registerIpc(
   });
 
   handleLibrary(
-    IPC.createSkill,
-    async (
-      event,
-      sessionId: string,
-      plan: SkillPlan,
-      placement: SkillPlacement = "install",
-    ): Promise<SkillCreateResult> => {
-      if (!isValidSessionId(sessionId)) return { ok: false, error: "Unknown session." };
-      if (isProviderSwitching()) return providerChangeInProgress;
-      if (!sessionOperations.beginOperation(sessionId)) return operationUnavailable(sessionId);
+    IPC.previewSkill,
+    async (event, input: SkillPreviewRequest): Promise<SkillPreviewResult> => {
+      const parsed = SkillPreviewRequestSchema.safeParse(input);
+      if (!parsed.success) return { ok: false, error: "The Skill preview request is invalid." };
+      const request = parsed.data;
+      if (!isValidSessionId(request.sessionId)) return { ok: false, error: "Unknown session." };
+      if (!sessionOperations.beginOperation(request.sessionId)) {
+        return operationUnavailable(request.sessionId);
+      }
       try {
-        let target: SkillTarget = { kind: "install" };
-        if (placement === "export") {
-          // Export == download: let the user pick a destination folder; we drop a
-          // ready-to-use <name>/SKILL.md inside it. A dismissed dialog is a cancel, not an error.
+        let selection: SkillPlacementSelection;
+        if (request.placement === "codex-repository" || request.placement === "export") {
           const win = BrowserWindow.fromWebContents(event.sender) ?? undefined;
           const opts: OpenDialogOptions = {
-            title: "Export skill to folder",
-            defaultPath: path.join(os.homedir(), "Downloads"),
-            properties: ["openDirectory", "createDirectory"],
+            title:
+              request.placement === "codex-repository"
+                ? "Choose the Git repository root"
+                : "Choose an existing export folder",
+            defaultPath:
+              request.placement === "codex-repository"
+                ? os.homedir()
+                : path.join(os.homedir(), "Downloads"),
+            properties: ["openDirectory"],
           };
           const result = win
             ? await dialog.showOpenDialog(win, opts)
             : await dialog.showOpenDialog(opts);
-          if (result.canceled || result.filePaths.length === 0) return { ok: false, canceled: true };
-          target = { kind: "export", dir: result.filePaths[0] };
-        }
-        // Final Skill export is deterministic and local-only. No provider turn or
-        // sensitive-data detector is needed after the reviewed plan is approved.
-        const { skill, path: file } = await builder.create(sessionId, plan, target);
-        return { ok: true, skill, path: file, placement };
-      } catch (err) {
-        const error = "The reviewed Skill could not be safely created.";
-        if (err instanceof Error && err.name === "UnauthorizedAllowedToolsError") {
-          log.warn("create skill rejected an unauthorized allowed-tools request");
+          if (result.canceled || result.filePaths.length === 0) {
+            return { ok: false, canceled: true };
+          }
+          selection =
+            request.placement === "codex-repository"
+              ? { placement: request.placement, repositoryDir: result.filePaths[0] }
+              : { placement: request.placement, exportDir: result.filePaths[0] };
         } else {
-          log.warn("reviewed Skill creation failed");
+          selection = { placement: request.placement };
         }
-        return { ok: false, error };
+
+        // This performs deterministic rendering, full local package validation,
+        // strict secret scanning, and read-only ownership inspection. It cannot
+        // create a root, marker, package, or session registry file.
+        const preview = await builder.preview(request.sessionId, request.plan, selection);
+        return { ok: true, preview };
+      } catch {
+        log.warn("reviewed Skill preview failed");
+        return { ok: false, error: "The reviewed Skill could not be safely previewed." };
       } finally {
-        sessionOperations.endOperation(sessionId);
+        sessionOperations.endOperation(request.sessionId);
+      }
+    },
+  );
+
+  handleLibrary(
+    IPC.createSkill,
+    async (event, input: SkillApplyRequest): Promise<SkillCreateResult> => {
+      const parsed = SkillApplyRequestSchema.safeParse(input);
+      if (!parsed.success) return { ok: false, error: "The Skill apply request is invalid." };
+      const request = parsed.data;
+      if (!isValidSessionId(request.sessionId)) return { ok: false, error: "Unknown session." };
+      if (!sessionOperations.beginOperation(request.sessionId)) {
+        return operationUnavailable(request.sessionId);
+      }
+      try {
+        const confirmationPreview = builder.claimPreviewForConfirmation(
+          request.sessionId,
+          request.previewId,
+        );
+        if (!confirmationPreview?.preview.canApply) {
+          return { ok: false, error: "The Skill preview expired or is no longer valid." };
+        }
+        const preview = confirmationPreview.preview;
+        const win = BrowserWindow.fromWebContents(event.sender) ?? undefined;
+        const options = {
+          type: "warning" as const,
+          title: "Confirm skill package write",
+          message:
+            preview.operation === "owned-update"
+              ? "Update this owned skill package?"
+              : "Apply this skill package?",
+          detail: renderSkillNativeConfirmationDetail(confirmationPreview),
+          buttons: ["Cancel", preview.operation === "owned-update" ? "Update" : "Apply"],
+          defaultId: 0,
+          cancelId: 0,
+          noLink: true,
+        };
+        const confirmation = win
+          ? await dialog.showMessageBox(win, options)
+          : await dialog.showMessageBox(options);
+        if (confirmation.response !== 1) return { ok: false, canceled: true };
+
+        const result = await builder.apply(request.sessionId, request.previewId);
+        return {
+          ok: true,
+          skill: result.skill,
+          path: result.path,
+          placement: result.placement,
+        };
+      } catch {
+        log.warn("reviewed Skill application failed");
+        return { ok: false, error: "The reviewed Skill could not be safely applied." };
+      } finally {
+        builder.discardPreview(request.sessionId, request.previewId);
+        sessionOperations.endOperation(request.sessionId);
       }
     },
   );
@@ -572,15 +643,69 @@ export function registerIpc(
     return { ok: true };
   });
 
-  handleLibrary(IPC.revealSkill, (_event, sessionId: string) => {
-    if (!isValidSessionId(sessionId)) return { ok: false };
-    const skill = loadPersistedSkill(sessionId);
-    return revealOwnedArtifact(
-      skill,
-      () => assertPersistedSkillRevealTarget(sessionId),
-      (target) => shell.showItemInFolder(target),
-    );
+  handleLibrary(IPC.revealSkill, (_event, input: SkillRevealRequest) => {
+    const parsed = SkillRevealRequestSchema.safeParse(input);
+    if (!parsed.success || !isValidSessionId(parsed.data.sessionId)) {
+      return { ok: false, error: "The owned Skill could not be safely revealed." };
+    }
+    try {
+      const target = assertPersistedSkillRevealTarget(
+        parsed.data.sessionId,
+        parsed.data.deliveryId,
+      );
+      shell.showItemInFolder(target);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: "The owned Skill could not be safely revealed." };
+    }
   });
+
+  handleLibrary(
+    IPC.removeSkill,
+    async (event, input: SkillDeliveryRequest): Promise<SkillRemoveResult> => {
+      const parsed = SkillDeliveryRequestSchema.safeParse(input);
+      if (!parsed.success || !isValidSessionId(parsed.data.sessionId)) {
+        return { ok: false, error: "The Skill removal request is invalid." };
+      }
+      const request = parsed.data;
+      const skill = loadPersistedSkill(request.sessionId);
+      const delivery = skill?.deliveries.find((candidate) => candidate.id === request.deliveryId);
+      if (!skill || !delivery) {
+        return { ok: false, error: "The owned Skill delivery was not found." };
+      }
+      if (!sessionOperations.beginOperation(request.sessionId)) {
+        return operationUnavailable(request.sessionId);
+      }
+      try {
+        const win = BrowserWindow.fromWebContents(event.sender) ?? undefined;
+        const options = {
+          type: "warning" as const,
+          title: "Confirm owned skill removal",
+          message: `Remove ${skill.name} from ${delivery.host}?`,
+          detail:
+            `${delivery.target}\n\nOnly the exact unchanged files tracked by Skill Recorder will be removed.`,
+          buttons: ["Cancel", "Remove"],
+          defaultId: 0,
+          cancelId: 0,
+          noLink: true,
+        };
+        const confirmation = win
+          ? await dialog.showMessageBox(win, options)
+          : await dialog.showMessageBox(options);
+        if (confirmation.response !== 1) return { ok: false };
+        const updated = await builder.remove(request.sessionId, request.deliveryId);
+        return { ok: true, skill: updated };
+      } catch {
+        log.warn("owned Skill removal failed");
+        return {
+          ok: false,
+          error: "The owned Skill was modified or could not be safely removed.",
+        };
+      } finally {
+        sessionOperations.endOperation(request.sessionId);
+      }
+    },
+  );
 
   handleLibrary(
     IPC.buildAutomation,

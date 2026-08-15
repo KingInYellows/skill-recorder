@@ -97,7 +97,10 @@ test("missing persisted output is refused without validation or shell access", (
 
 test("IPC reveal registrations never pass persisted paths directly to the shell", () => {
   const source = readFileSync(new URL("./ipc.ts", import.meta.url), "utf8");
-  assert.match(source, /assertPersistedSkillRevealTarget\(sessionId\)/);
+  assert.match(
+    source,
+    /assertPersistedSkillRevealTarget\([\s\S]{0,120}?parsed\.data\.sessionId,[\s\S]{0,120}?parsed\.data\.deliveryId/,
+  );
   assert.match(source, /assertPersistedAutomationRevealTarget\(sessionId\)/);
   assert.doesNotMatch(source, /showItemInFolder\(skill\.exportedPath\)/);
   assert.doesNotMatch(source, /showItemInFolder\(automation\.exportedPath\)/);

@@ -22,6 +22,7 @@ import path from "node:path";
 
 import { SkillBuilder } from "../../electron/skillbuilder/builder";
 import { createAgentRuntime } from "../../electron/provider-runtime";
+import { buildTargetFor } from "../../common/architecture-registry";
 import type { SkillPlan } from "../../common/skill";
 import { seedScenario } from "../lib/seed";
 import { skillScenarios } from "./scenarios";
@@ -90,8 +91,12 @@ async function main(): Promise<void> {
     const res: Result = { id: scenario.id, title: scenario.title, ok: false, durationMs: 0 };
     try {
       seedScenario(root, scenario);
+      const placement = buildTargetFor(scenario.architecture, "skill").placements[0];
+      if (!placement || placement === "install") {
+        throw new Error(`No Skill placement is configured for ${scenario.architecture}.`);
+      }
       const plan = await builder.build(
-        { sessionId: scenario.id, architecture: scenario.architecture },
+        { sessionId: scenario.id, architecture: scenario.architecture, placement },
         (text) => text,
       );
       res.plan = plan;

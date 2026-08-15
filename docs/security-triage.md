@@ -13,8 +13,10 @@ required by the provider-runtime work.
 - GitHub source: authenticated, read-only REST/`gh` review of open issues and related
   pull requests
 - Code source: static inspection of the exact baseline commit above
-- Dynamic validation: **not performed as part of triage**; test requirements below are
-  remediation gates, not claims that tests passed
+- Dynamic validation: **not performed as part of the baseline issue triage**. Feature-branch
+  deterministic tests and the separate dated Codex CLI smoke below are implementation evidence,
+  not proof that Microsoft upstream, native ChatGPT desktop, or a future Codex runtime adapter is
+  production-ready.
 
 The live REST query returned open issues #8, #10, #12-#17, and #35 as explicitly
 High/Medium in their title or body, plus grouped hardening backlog #11. An open issue is
@@ -48,6 +50,11 @@ and #17 plus backlog items L1-L3 and L6. Issue #10 and #16/L5 remain applicable 
 blockers, and L7 remains an unresolved release supply-chain disposition. The result is
 therefore **DEVELOPMENT PREVIEW**, not a Release Candidate or Production Ready.
 
+The deterministic Agent Skill placement boundary described below does not resolve #10 or #16/L5.
+The Codex runtime adapter is also separately deferred after a negative read-containment result;
+this does not prevent local package export, but it does prevent treating Codex as an authorized
+Skill Recorder provider runtime.
+
 The provider-runtime PR must fix direct trust-boundary overlaps before enabling a remote
 custom provider. Indirect Medium reliability findings may be deferred only with an explicit
 owner and follow-up; any such deferral keeps the fork at **DEVELOPMENT PREVIEW**.
@@ -76,13 +83,69 @@ pass; it is not a claim that Microsoft upstream has merged the fix.
 | Credential endpoint binding | **Fixed in branch** | Secure/environment keys are scoped to one canonical Chat Completions endpoint in `electron/provider-settings-store.ts` | Settings A-to-B non-forwarding tests |
 | Invalid explicit startup configuration | **Fixed in branch** | `electron/main.ts` composes an unavailable runtime instead of Copilot fallback | Settings-store blocked-startup tests |
 | Strict provider-bound scanning | **Fixed in branch** | Provider work requires a readable session, complete valid `events.jsonl`, readable required artifacts, and strict detectors before runtime creation | `electron/sensitive/scanner.test.ts`; `electron/sensitive/secrets.test.ts`; workflow integration tests |
-| Skill/Automation persisted output containment | **Fixed in branch** | Canonical roots, per-session ownership markers, real-path checks, and regular-file-only reuse for `SKILL.md` and `automation.json` | Both builder `export-path.test.ts` suites; workflow integration |
+| Skill/Automation persisted output containment | **Fixed in branch** | Canonical roots, v2 per-session Skill package manifests, real-path checks, and exact unchanged owned operations for Skill packages and `automation.json` | Both builder `export-path.test.ts` suites; workflow integration; reveal tests |
+| Reviewed Skill package boundary | **Fixed in branch** | Exact-plan deterministic package, optional `agents/openai.yaml`, strict preview/apply package scans, main-owned one-use preview, native confirmation, and rollback-safe placement | `common/skill-security.test.ts`; `electron/skillbuilder/export-path.test.ts`; provider workflow and IPC tests |
+| Codex CLI discovery/runtime containment | **Discovery passed; runtime adapter deferred** | 2026-08-14 explicit, implicit, and negative activation controls passed, but `read-only` allowed at least one random synthetic outside-repository sentinel read | `scripts/smoke-codex-skill.mjs`; no real session or repository path was supplied |
 | Provider-switch disclosure race | **Fixed in branch** | `ProviderController` and every provider workflow share one operation gate, so a pre-send scan blocks switching and switching blocks new scans | `electron/provider-controller.test.ts`; `electron/session-operation-gate.test.ts` |
 | Provider-settings renderer boundary | **Fixed in branch** | Main-process sender authorization permits only the live Library window; snapshots are sent only to that window | `electron/provider-settings-ipc.test.ts` |
 | Provider/session IPC renderer boundary | **Fixed in branch** | Exact live-window authorization confines provider/full-session methods and progress to Library; Recorder receives only strict aggregate counts | `electron/library-ipc.test.ts`; `electron/artifact-reveal.test.ts` |
 | Malformed provider-bound renderer inputs | **Fixed in branch** | Strict bounded schemas run before session leases, scans, or prompt construction; thrown workflow/diagnostic data is collapsed at IPC logs/results | `common/ipc-security.test.ts` |
 | Third-party diagnostic sinks | **Fixed in branch** | Copilot SDK/CLI logging is disabled and exact forwarded stderr prefixes are filtered; Transformers/ONNX logging is disabled before narration work; macOS active-window parsing is repository-owned and static-error-only | Copilot runtime/filter tests; `electron/narration/whisper.test.ts`; `electron/recording-privacy.test.ts` |
 | CI action and candidate-installer integrity | **Fixed in branch** | External actions use reviewed full SHAs; same-repository CI exercises the checked-out candidate SHA and allowlisted source repository | `scripts/compliance.test.mjs`; installer filesystem/canary tests |
+
+## Agent Skill package boundary and Codex smoke disposition
+
+The branch replaces the former direct single-file Skill export with a deterministic reviewed
+package boundary:
+
+- The exact human-edited plan is rendered locally with no post-approval provider call. Every
+  package contains `SKILL.md`; Codex user/repository placements and portable Agent Skill exports
+  also contain deterministic `agents/openai.yaml`. GitHub Copilot user placement omits that
+  OpenAI-specific metadata. Capability and invocation metadata is compatibility information, not
+  a runtime sandbox.
+- A strict local secret scan covers every final package file during read-only preview and again
+  over the exact cached bytes immediately before apply. Detection or detector failure occurs
+  before a placement root, package, ownership manifest, or `skill.json` can be written and does
+  not invoke the provider.
+- Placement is explicit: GitHub Copilot user (`<home>/.copilot/skills`), Codex user
+  (`<home>/.agents/skills`), Codex repository (`<repository>/.agents/skills`), or an existing
+  user-selected local export folder. Repository/export selection uses a native main-process
+  directory chooser.
+- The main process retains the exact plan, bytes, resolved path, registry fingerprint, and
+  ownership inspection behind an expiring one-use preview token. Apply accepts only session ID
+  plus token. Its cancel-default native confirmation displays host/scope, canonical destination,
+  per-file lengths and SHA-256 hashes, and compatibility/security warnings.
+- `.skill-recorder-owner.json` is a strict version-2 ownership manifest binding the session,
+  normalized slug, placement/host/scope, canonical-root hash, exact file manifest, and aggregate
+  package fingerprint. V2 update, reveal, and removal require the exact unchanged prior
+  direct-child tree. A separately validated legacy v1 Copilot artifact retains read-only reveal
+  only and cannot authorize update/removal. Unowned portable-name collisions,
+  missing/extra/modified files, malformed markers,
+  symlink/junction chains, hard-linked package files, leading/trailing-whitespace destinations,
+  lexical UNC/device and POSIX double-slash network paths, redirected roots, and unsafe repository
+  roots fail closed. Mapped drives and mounted network filesystems are not reliably identifiable
+  from their ordinary local-looking absolute paths and are not claimed to be blocked.
+- Apply re-inspects after confirmation and uses a private same-filesystem workspace inside the
+  selected allowed base. User/repository workspaces sit beside, never inside, the live skills root.
+  Manual export uses a hidden wrapper inside the selected export root, with complete transaction
+  packages nested beneath it rather than present as direct-child export packages. Owned updates
+  and removals keep exact backup/quarantine bytes there until registry commit; rollback restores
+  them, and finalize/rollback clean the workspace.
+
+This design narrows but does not eliminate same-account filesystem TOCTOU. A second process with
+the user's OS authority can try to race individual path checks and renames because the
+implementation does not hold a stable directory handle/lock or cross a separate-principal
+boundary. Exact hashes and re-inspection make many races fail closed; they are not a defense
+against OS-account compromise.
+
+On **2026-08-14**, the Codex CLI synthetic smoke passed explicit repository-skill activation,
+implicit description-based activation, structured completion, and a negative near-match control.
+The same smoke's containment probe observed at least one randomly generated sentinel outside the
+working repository under `--sandbox read-only`. Only disposable synthetic paths and contents were
+supplied; no real Skill Recorder session path, recording, or real repository path was exposed.
+Accordingly, repository Skill discovery is positive compatibility evidence, but the Codex runtime
+adapter remains deferred. This smoke is not live proof of native ChatGPT desktop discovery,
+capability enforcement, privacy behavior, or production readiness.
 
 ## Open High and Medium issue triage
 
@@ -136,6 +199,8 @@ removed entirely: final `SKILL.md` content is rendered locally from the exact hu
 including its ordered steps, declared values, and exact reviewed `allowedTools`. Pure and workflow
 integration tests cover empty approvals, invalid/duplicate values, undeclared value tokens,
 deterministic zero-final-call output, malicious provider prose isolation, and YAML-safe output.
+The reviewed package is additionally strict-scanned before preview and apply, then bound to the
+main-owned native-confirmation and v2 hash-manifest transaction described above.
 
 Open PR [#40](https://github.com/microsoft/skill-recorder/pull/40) is not baseline evidence:
 it remains open and review-required, is based on an older main, does not cover the builder
@@ -533,11 +598,11 @@ assembled runtime metadata to the user-selected destination.
 
 ## Remediation priority and release gates
 
-Completed in this branch: #8/L1, #12, #13, #14/L6, #15, #17, L2, L3, and the
-metadata-only debug boundary. Strict provider scans, shared provider-switch/workflow
-coordination, per-session Skill/Automation ownership, exact-Library provider/session IPC,
-bounded provider-bound renderer schemas, and static workflow/diagnostic IPC errors also have
-deterministic coverage.
+Completed in this branch: #8/L1, #12, #13, #14/L6, #15, #17, L2, L3, the metadata-only
+debug boundary, and the deterministic reviewed Skill package boundary. Strict provider scans,
+strict final-package scans, shared provider-switch/workflow coordination, version-2 exact-package
+Skill ownership, Automation ownership, exact-Library provider/session IPC, bounded provider-bound
+renderer schemas, and static workflow/diagnostic IPC errors also have deterministic coverage.
 
 Remaining release gates, in priority order:
 
@@ -545,8 +610,13 @@ Remaining release gates, in priority order:
    limit before moving beyond DEVELOPMENT PREVIEW.
 2. Resolve #16/L5 with immutable Whisper revision/hash evidence before moving beyond
    DEVELOPMENT PREVIEW.
-3. Resolve #11/L7 before publishing source-install instructions or a release.
-4. Preserve #35's reviewed Sharp/libvips and compliance state.
+3. Keep the Codex runtime adapter disabled until a stronger isolation design prevents or
+   explicitly contains access to Skill Recorder sessions and unrelated repositories; repeat the
+   synthetic outside-repository negative probe as a gate.
+4. Treat native ChatGPT desktop discovery as a manual verification gate until a dated live smoke
+   proves it; Codex CLI discovery is not equivalent evidence.
+5. Resolve #11/L7 before publishing source-install instructions or a release.
+6. Preserve #35's reviewed Sharp/libvips and compliance state.
 
 Completion of an implementation item requires deterministic tests that exercise the stated
 boundary. A green compile, an LLM evaluation, an open upstream PR, or a passing narrow fixture

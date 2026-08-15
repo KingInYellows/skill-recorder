@@ -5,6 +5,7 @@ import {
   ARCHITECTURES,
   DEFAULT_TARGET,
   SkillArchitecture,
+  TARGET_PLACEMENTS,
   TARGETS,
   buildTargetFor,
   defineArchitectures,
@@ -24,6 +25,13 @@ test("the manifest derives architecture validation and target availability", () 
     "copilot-studio",
   ]);
   assert.equal(SkillArchitecture.safeParse("generic").success, false);
+  assert.deepEqual(TARGET_PLACEMENTS, [
+    "copilot-user",
+    "codex-user",
+    "codex-repository",
+    "export",
+    "install",
+  ]);
 
   assert.deepEqual(
     ARCHITECTURES.map(({ id, enabled }) => [id, enabled]),
@@ -45,10 +53,16 @@ test("the manifest derives architecture validation and target availability", () 
       ],
     ),
     [
-      ["scout", "skill", true, ["install", "export"], "Scout"],
+      ["scout", "skill", true, ["copilot-user", "export"], "Scout"],
       ["scout", "automation", true, ["install"], "Scout"],
       ["cowork", "skill", true, ["export"], "Microsoft 365 Copilot"],
-      ["agent-skill", "skill", true, ["export"], "your agent"],
+      [
+        "agent-skill",
+        "skill",
+        true,
+        ["codex-user", "codex-repository", "export"],
+        "Codex",
+      ],
       ["copilot-studio", "skill", false, ["export"], "Copilot Studio"],
     ],
   );
@@ -68,8 +82,27 @@ test("the manifest derives architecture validation and target availability", () 
 });
 
 test("target placements are enforced from the manifest", () => {
-  assert.equal(requireTargetPlacement("scout", "skill", "install").architecture, "scout");
+  assert.equal(
+    requireTargetPlacement("scout", "skill", "copilot-user").architecture,
+    "scout",
+  );
+  assert.equal(
+    requireTargetPlacement("agent-skill", "skill", "codex-user").architecture,
+    "agent-skill",
+  );
+  assert.equal(
+    requireTargetPlacement("agent-skill", "skill", "codex-repository").architecture,
+    "agent-skill",
+  );
+  assert.equal(
+    requireTargetPlacement("scout", "automation", "install").architecture,
+    "scout",
+  );
   assert.equal(requireTargetPlacement("cowork", "skill", "export").architecture, "cowork");
+  assert.throws(
+    () => requireTargetPlacement("scout", "skill", "install"),
+    /Architecture "scout" target "skill" does not support "install" placement/,
+  );
   assert.throws(
     () => requireTargetPlacement("cowork", "skill", "install"),
     /Architecture "cowork" target "skill" does not support "install" placement/,
@@ -86,7 +119,7 @@ test("architecture definitions reject invalid registry shapes", () => {
     label: "Skill",
     enabled: true,
     note: "Enabled.",
-    placements: ["install"] as const,
+    placements: ["export"] as const,
   };
   const architecture = (
     id: string,
@@ -132,11 +165,34 @@ test("architecture definitions reject invalid registry shapes", () => {
     () =>
       defineArchitectures([
         {
-          ...architecture("duplicate-placement"),
-          targets: [{ ...skill, placements: ["install", "install"] }],
+          ...architecture("legacy-skill-install"),
+          targets: [{ ...skill, placements: ["install"] }],
         },
       ]),
-    /Architecture "duplicate-placement" target "skill" declares placement "install" more than once/,
+    /target "skill" may use legacy placement "install" only for automations/,
+  );
+  assert.throws(
+    () =>
+      defineArchitectures([
+        architecture("skill-placement-on-automation", [
+          {
+            ...skill,
+            kind: "automation",
+            placements: ["codex-user"],
+          },
+        ]),
+      ]),
+    /target "automation" may use skill placement "codex-user" only for skills/,
+  );
+  assert.throws(
+    () =>
+      defineArchitectures([
+        {
+          ...architecture("duplicate-placement"),
+          targets: [{ ...skill, placements: ["export", "export"] }],
+        },
+      ]),
+    /Architecture "duplicate-placement" target "skill" declares placement "export" more than once/,
   );
   assert.throws(
     () =>

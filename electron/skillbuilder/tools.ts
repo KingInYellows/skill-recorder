@@ -1,6 +1,7 @@
 import {
   SkillPlanSchema,
   type SkillArchitecture,
+  type SkillPlacement,
   type SkillPlan,
 } from "../../common/skill";
 import type { AgentTool } from "../agent-runtime/types";
@@ -8,6 +9,7 @@ import type { AgentTool } from "../agent-runtime/types";
 /** Everything the builder's skill-specific tools are bound to for one session. */
 export interface SkillToolContext {
   architecture: SkillArchitecture;
+  placement: SkillPlacement;
   /** Streamed to the UI as the agent works. */
   onProgress?: (message: string) => void;
   /** Called when the agent proposes a (validated) plan for review. */
@@ -24,6 +26,10 @@ export interface SkillToolContext {
 export function createSkillBuilderTools(ctx: SkillToolContext): AgentTool[] {
   const { architecture, onPlan } = ctx;
   const progress = (m: string) => ctx.onProgress?.(m);
+  // Scout and Cowork catalogues both document exact allowed-tools entries even
+  // when their package is exported for manual installation. Placement alone is
+  // therefore not the compatibility profile.
+  const supportsNamedHostTools = architecture === "scout" || architecture === "cowork";
 
   const proposePlan: AgentTool = {
     name: "propose_plan",
@@ -91,8 +97,9 @@ export function createSkillBuilderTools(ctx: SkillToolContext): AgentTool[] {
               },
               tool: {
                 type: "string",
-                description:
-                  "The native tool/skill this step uses, e.g. \"workiq_search_chats\" or \"Bash(gh *)\".",
+                description: supportsNamedHostTools
+                  ? "The exact host capability identifier documented by the selected catalogue."
+                  : "A plain capability description, not a host-specific tool identifier.",
               },
             },
             required: ["kind", "title", "text"],
@@ -102,7 +109,9 @@ export function createSkillBuilderTools(ctx: SkillToolContext): AgentTool[] {
         allowedTools: {
           type: "array",
           items: { type: "string" },
-          description: "allowed-tools frontmatter patterns, e.g. \"Bash(git *)\", \"Read\", \"Write\".",
+          description: supportsNamedHostTools
+            ? "Only exact allowed-tools entries documented by the selected host catalogue."
+            : "Must be an empty array because the selected target documents no enforceable allowlist field.",
         },
       },
       required: ["name", "title", "description"],

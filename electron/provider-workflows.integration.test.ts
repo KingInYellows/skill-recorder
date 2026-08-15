@@ -27,7 +27,8 @@ const STARTED_AT = 1_786_641_600_000;
 const identityRedactor = (text: string): string => text;
 const ANALYSIS_FEEDBACK_CANARY = `ghp_${"A3".repeat(18)}`;
 const SKILL_FEEDBACK_CANARY = `ghp_${"B4".repeat(18)}`;
-const SKILL_PLAN_CANARY = `ghp_${"C5".repeat(18)}`;
+const SKILL_PLAN_REVIEWED_MARKER = "REVIEWED_PLAN_MARKER_20260814";
+const SKILL_PLAN_SECRET_CANARY = `ghp_${"C5".repeat(18)}`;
 const AUTOMATION_FEEDBACK_CANARY = `ghp_${"D6".repeat(18)}`;
 
 function createRecording(root: string, sessionId: string): string {
@@ -113,7 +114,9 @@ test("provider-neutral workflows use one deterministic fake provider harness", a
   const sessionsRoot = path.join(root, "sessions");
   const skillsRoot = path.join(root, "skills");
   const automationsRoot = path.join(root, "automations");
+  const placementEnvironment = { platform: process.platform, homeDir: root };
   mkdirSync(sessionsRoot);
+  mkdirSync(skillsRoot);
 
   const priorSessions = process.env.SKILL_RECORDER_SESSIONS_DIR;
   const priorSkills = process.env.SKILL_RECORDER_SKILLS_DIR;
@@ -283,10 +286,10 @@ test("provider-neutral workflows use one deterministic fake provider harness", a
         ],
       },
     ]);
-    const builder = new SkillBuilder(() => undefined, runtime);
+    const builder = new SkillBuilder(() => undefined, runtime, { placementEnvironment });
 
     const proposed = await builder.build(
-      { sessionId, architecture: "agent-skill" },
+      { sessionId, architecture: "agent-skill", placement: "export" },
       identityRedactor,
     );
     assert.equal(proposed.title, initialPlan.title);
@@ -296,6 +299,7 @@ test("provider-neutral workflows use one deterministic fake provider harness", a
       {
         sessionId,
         architecture: "agent-skill",
+        placement: "export",
         feedback: skillFeedback,
       },
       await providerRedactor(sessionId, skillFeedback),
@@ -313,7 +317,7 @@ test("provider-neutral workflows use one deterministic fake provider harness", a
       name: "human-edited-portable-skill",
       title: "Human-edited portable skill",
       description:
-        `Human-reviewed description: portable repository review. ${SKILL_PLAN_CANARY}`,
+        `Human-reviewed description: portable repository review. ${SKILL_PLAN_REVIEWED_MARKER}`,
       values: [{ id: "repo_path", name: "Repository path", value: "C:/reviewed/project" }],
       steps: [
         {
@@ -331,25 +335,33 @@ test("provider-neutral workflows use one deterministic fake provider harness", a
       ],
       allowedTools: ["Read", "Bash(git *)"],
     });
-    const result = await builder.create(
+    const preview = await builder.preview(
       sessionId,
       editedPlan,
-      { kind: "export", dir: skillsRoot },
+      { placement: "export", exportDir: skillsRoot },
     );
+    assert.equal(preview.canApply, true);
+    assert.equal(preview.operation, "new-install");
+    assert.ok(preview.previewId);
+    assert.ok(builder.claimPreviewForConfirmation(sessionId, preview.previewId));
+    const result = await builder.apply(sessionId, preview.previewId);
     const markdown = readFileSync(result.path, "utf8");
+    const metadataPath = path.join(path.dirname(result.path), "agents", "openai.yaml");
+    const metadata = readFileSync(metadataPath, "utf8");
 
     assert.equal(runtime.id, "openai-compatible");
-    assert.equal(runtime.sessions.length, 1, "create should reuse no provider-neutral session");
-    assert.equal(runtime.sessions[0].prompts.length, 2, "create must not invoke the provider");
+    assert.equal(runtime.sessions.length, 1, "preview/apply should create no provider-neutral session");
+    assert.equal(runtime.sessions[0].prompts.length, 2, "preview/apply must not invoke the provider");
     assert.equal(runtime.sessions[0].disposed, true, "a completed Skill conversation is terminal");
     assert.equal(result.skill.name, editedPlan.name, "the reviewed name is authoritative");
     assert.equal(result.skill.description, editedPlan.description, "the reviewed description is authoritative");
     assert.deepEqual(result.skill.plan, editedPlan);
     assert.deepEqual(result.skill.allowedTools, ["Read", "Bash(git *)"]);
-    assert.equal(result.path, path.join(skillsRoot, editedPlan.name, "SKILL.md"));
+    assert.equal(result.path, path.join(preview.canonicalDestination, "SKILL.md"));
     assert.match(markdown, /^---\nname: human-edited-portable-skill\n/m);
     assert.match(markdown, /description: "Human-reviewed description: portable repository review\./);
-    assert.match(markdown, new RegExp(SKILL_PLAN_CANARY));
+    assert.match(markdown, new RegExp(SKILL_PLAN_REVIEWED_MARKER));
+    assert.match(metadata, new RegExp(SKILL_PLAN_REVIEWED_MARKER));
     assert.match(markdown, /C:\/reviewed\/project/);
     assert.match(markdown, /Read reviewed path/);
     assert.match(markdown, /Summarize in reviewed order/);
@@ -357,18 +369,108 @@ test("provider-neutral workflows use one deterministic fake provider harness", a
     assert.doesNotMatch(markdown, /exfiltrate|Bash\(curl \*\)/);
     assert.deepEqual(JSON.parse(readFileSync(path.join(dir, "skill.json"), "utf8")), result.skill);
 
-    const second = await builder.create(
+    const secondPreview = await builder.preview(
       sessionId,
       editedPlan,
-      { kind: "export", dir: skillsRoot },
+      { placement: "export", exportDir: skillsRoot },
     );
+    assert.equal(secondPreview.canApply, true);
+    assert.equal(secondPreview.operation, "owned-update");
+    assert.equal(secondPreview.packageFingerprint, preview.packageFingerprint);
+    assert.ok(secondPreview.previewId);
+    assert.ok(builder.claimPreviewForConfirmation(sessionId, secondPreview.previewId));
+    const second = await builder.apply(sessionId, secondPreview.previewId);
     assert.equal(second.path, result.path, "same-session re-export should reuse only its owned path");
     assert.deepEqual(
       readFileSync(second.path),
       Buffer.from(markdown),
       "the same reviewed Skill plan must render byte-for-byte identically",
     );
-    assert.equal(runtime.sessions[0].prompts.length, 2, "re-export must remain provider-free");
+    assert.deepEqual(
+      readFileSync(metadataPath),
+      Buffer.from(metadata),
+      "the same reviewed plan must render byte-identical deterministic metadata",
+    );
+    assert.equal(runtime.sessions[0].prompts.length, 2, "re-preview/apply must remain provider-free");
+    await builder.dispose();
+  });
+
+  await t.test("Skill preview rejects a reviewed credential before any provider call or write", async () => {
+    const sessionId = "generic-agent-skill-secret-refusal";
+    const dir = path.join(sessionsRoot, sessionId);
+    createApprovedAnalysis(sessionsRoot, sessionId);
+    const plan = SkillPlanSchema.parse({
+      architecture: "agent-skill",
+      name: "credential-shaped-reviewed-skill",
+      title: "Credential-shaped reviewed skill",
+      description: `This reviewed description contains ${SKILL_PLAN_SECRET_CANARY}.`,
+      steps: [{
+        kind: "calculation",
+        title: "Review",
+        text: "Review only the approved synthetic input.",
+      }],
+      allowedTools: [],
+    });
+    const runtime = new FakeAgentRuntime([]);
+    const builder = new SkillBuilder(() => undefined, runtime, { placementEnvironment });
+
+    await assert.rejects(
+      builder.preview(sessionId, plan, { placement: "export", exportDir: skillsRoot }),
+      (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, /credential-shaped value/);
+        assert.equal(error.message.includes(SKILL_PLAN_SECRET_CANARY), false);
+        return true;
+      },
+    );
+    assert.equal(runtime.sessions.length, 0, "local package scanning must not invoke a provider");
+    assert.equal(existsSync(path.join(skillsRoot, plan.name)), false);
+    assert.equal(existsSync(path.join(dir, "skill.json")), false);
+    await builder.dispose();
+  });
+
+  await t.test("Skill apply fails closed when the package detector fails after preview", async () => {
+    const sessionId = "generic-agent-skill-package-detector-failure";
+    const dir = path.join(sessionsRoot, sessionId);
+    createApprovedAnalysis(sessionsRoot, sessionId);
+    const plan = SkillPlanSchema.parse({
+      architecture: "agent-skill",
+      name: "package-detector-failure",
+      title: "Package detector failure",
+      description: "Exercise fail-closed package scanning.",
+      steps: [{
+        kind: "calculation",
+        title: "Review",
+        text: "Review the approved synthetic input.",
+      }],
+      allowedTools: [],
+    });
+    const runtime = new FakeAgentRuntime([]);
+    let scanCalls = 0;
+    const builder = new SkillBuilder(() => undefined, runtime, {
+      placementEnvironment,
+      scanPackage: async () => {
+        scanCalls += 1;
+        if (scanCalls === 2) throw new Error("synthetic package detector failure");
+      },
+    });
+
+    const preview = await builder.preview(
+      sessionId,
+      plan,
+      { placement: "export", exportDir: skillsRoot },
+    );
+    assert.equal(preview.canApply, true);
+    assert.ok(preview.previewId);
+    assert.ok(builder.claimPreviewForConfirmation(sessionId, preview.previewId));
+    await assert.rejects(
+      builder.apply(sessionId, preview.previewId),
+      /synthetic package detector failure/,
+    );
+    assert.equal(scanCalls, 2, "apply must rescan the exact cached package before writing");
+    assert.equal(runtime.sessions.length, 0);
+    assert.equal(existsSync(path.join(skillsRoot, plan.name)), false);
+    assert.equal(existsSync(path.join(dir, "skill.json")), false);
     await builder.dispose();
   });
 
@@ -385,10 +487,10 @@ test("provider-neutral workflows use one deterministic fake provider harness", a
       allowedTools: ["Read"],
     });
     const runtime = new FakeAgentRuntime([]);
-    const builder = new SkillBuilder(() => undefined, runtime);
+    const builder = new SkillBuilder(() => undefined, runtime, { placementEnvironment });
 
     await assert.rejects(
-      builder.create(sessionId, plan, { kind: "export", dir: skillsRoot }),
+      builder.preview(sessionId, plan, { placement: "export", exportDir: skillsRoot }),
       /references a value token that is not declared/,
     );
     assert.equal(runtime.sessions.length, 0);
@@ -403,14 +505,14 @@ test("provider-neutral workflows use one deterministic fake provider harness", a
     createApprovedAnalysis(sessionsRoot, skillSessionId);
     createApprovedAnalysis(sessionsRoot, automationSessionId);
     const runtime = new FakeAgentRuntime([]);
-    const skillBuilder = new SkillBuilder(() => undefined, runtime);
+    const skillBuilder = new SkillBuilder(() => undefined, runtime, { placementEnvironment });
     const automationBuilder = new AutomationBuilder(() => undefined, runtime);
 
     await assert.rejects(
-      skillBuilder.create(
+      skillBuilder.preview(
         skillSessionId,
         undefined as unknown as SkillPlan,
-        { kind: "export", dir: skillsRoot },
+        { placement: "export", exportDir: skillsRoot },
       ),
     );
     await assert.rejects(
