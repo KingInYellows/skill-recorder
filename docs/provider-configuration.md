@@ -8,6 +8,29 @@ GitHub Copilot is the default on a genuine first run with no explicit provider c
 
 There is no silent fallback. If the selected provider cannot start or complete a workflow, that operation fails visibly.
 
+## Provider selection is separate from Skill placement
+
+Provider settings control only the runtime that analyzes a recording and proposes/refines a
+plan. They do not choose the Agent Skill format or its destination. Conversely, selecting a
+Codex destination does not switch the planning runtime to Codex and does not require an
+OpenAI API key. The supported planning choices remain GitHub Copilot and an explicitly
+configured OpenAI-compatible Chat Completions endpoint, with exactly the behavior described
+below.
+
+The user chooses a Skill placement before planning: GitHub Copilot user
+(`~/.copilot/skills`), Codex user (`~/.agents/skills`), an explicitly selected repository
+(`<repository>/.agents/skills`), or a user-selected export directory. The plan remains fully
+editable. Preview then renders the package deterministically without a provider call; native
+confirmation and ownership checks guard apply, update, and removal. Optional
+`agents/openai.yaml` is host presentation/invocation metadata, not provider configuration or
+runtime isolation.
+
+Codex CLI, SDK, and App Server are not selectable planning providers in this preview. The
+2026-08-14 evaluation found ambient capabilities and an outside-repository read in the CLI
+smoke, with no exact custom-tools-only allowlist; that adapter is therefore deferred. See the
+[dated capability matrix](provider-architecture.md#capability-decision--2026-08-14) and the
+[Agent Skill placement contract](provider-architecture.md#artifact-format-placement-and-delivery).
+
 ## Configure in the application
 
 Open the Library and choose **Provider settings**. The panel supports:

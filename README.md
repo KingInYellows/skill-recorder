@@ -32,8 +32,48 @@ form can teach the agent to submit *all* of them.
 3. 🧠 **Analyze.** Review the disclosed provider destination, then click Analyze to
    reconstruct one overall intent and an ordered list of steps. Review and edit until it
    reads right.
-4. ✨ **Create.** From an approved analysis, generate a reusable **Skill** and/or a
-   scheduled **Automation**.
+4. ✨ **Create.** Choose a Skill destination before planning, review and edit every
+   proposed step, then inspect an exact delivery preview before applying it. Automations
+   retain their existing install/export flow.
+
+## Agent Skill format and destinations
+
+An **artifact format** answers “what files make up the Skill?” A **placement** answers
+“where should this reviewed package be delivered?” Skill Recorder keeps those decisions
+separate: an Agent Skill is a provider-neutral `SKILL.md` package regardless of which
+provider helped draft its plan, while the selected placement controls discovery by the
+target host.
+
+| Placement | Destination root | Scope |
+| --- | --- | --- |
+| GitHub Copilot user | `~/.copilot/skills/<skill-name>/` | Current user |
+| Codex user | `~/.agents/skills/<skill-name>/` | Current user |
+| Codex repository | `<explicitly-selected-repository>/.agents/skills/<skill-name>/` | That repository only |
+| Export | `<selected-folder>/<skill-name>/` | Portable package; verify it in the destination host |
+
+Codex-targeted and portable Agent Skill packages can include a deterministic, optional
+`agents/openai.yaml`. It supplies display and invocation metadata, including implicit
+invocation policy; it is **not** a permission boundary, a tool allowlist, or runtime
+isolation. Per the [official OpenAI Agent Skills documentation](https://learn.chatgpt.com/docs/build-skills),
+Codex can invoke an installed Skill explicitly through `/skills` or `$skill-name`, and a
+host can select it implicitly from the `SKILL.md` description. Native ChatGPT uses its own
+`@` Skill picker for explicit invocation.
+
+Placement is selected before provider-assisted planning begins. After the plan is fully
+reviewed, Preview renders locally without another model call and shows the host and scope,
+canonical destination, operation, compatibility status, warnings or refusal reason, and
+every exact file with its SHA-256 hash and byte count. Apply is enabled only for a valid
+preview and requires a native main-process confirmation. A later update is allowed only
+for a package owned by Skill Recorder; reveal and removal use the exact persisted delivery,
+and removal requires both an in-app confirmation and a native confirmation.
+
+### Capability decision — 2026-08-14
+
+| Route | Evidence | Decision |
+| --- | --- | --- |
+| **A. Standalone Agent Skills** | Deterministic package tests pass. An authenticated Codex CLI `0.147.0` smoke in a temporary repository passed explicit invocation, implicit invocation, negative non-invocation, and structured completion. No user-root write was made. Native ChatGPT remains the authoritative manual acceptance gate. | Implemented required path; Codex has live/local proof, while native ChatGPT is manual-gate only. |
+| **B. Codex as the planning runtime** | The smoke exposed ambient capabilities and successfully read a synthetic file outside the repository root; no exact custom-tools-only allowlist was found. | Deferred. It does not satisfy this repository's provider-runtime containment contract. |
+| **C. MCP-backed ChatGPT app** | The [ChatGPT app path](https://learn.chatgpt.com/use-cases/chatgpt-apps) would add an MCP server, app configuration, and separate deployment/authentication work. | Optional and deferred because standalone Agent Skills satisfy the required delivery path. |
 
 ## Get started
 
@@ -42,6 +82,11 @@ form can teach the agent to submit *all* of them.
 > this branch. The Microsoft release instructions below describe the clean upstream product;
 > to evaluate this branch, use [Develop from source](#develop-from-source) and the
 > [sanitized test plan](docs/testing-custom-provider.md).
+
+The preview also retains three explicit release blockers: bound whole-file decoding memory
+for long audio, pin Whisper assets to an immutable revision with a reviewed size/SHA manifest,
+and verify independently distributed source archives against a published digest. Passing
+Agent Skill or provider tests does not clear those blockers.
 
 Skill Recorder is published as a **source release**: one command downloads a pinned Node.js
 runtime, builds the exact release commit on your machine, and adds a **Skill Recorder (Source)**

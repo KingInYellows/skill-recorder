@@ -91,7 +91,47 @@ The configured provider runtime is shared by the provider-assisted stages:
 3. Skill plan proposal and refinement; and
 4. Automation plan proposal and refinement.
 
-Each provider-assisted workflow constructs its own exact tool set. Text-only analysis sessions omit both frame-listing and frame-reading tools; builder sessions never receive screenshot tools. Skill output remains provider-neutral: the active analysis provider does not choose the target agent format. After human review, the repository renders both the generic Agent `SKILL.md` and Automation from the exact edited plan without another model call. That deterministic boundary preserves reviewed step order, values, and capabilities instead of accepting new post-review model prose. Installed Skill paths and Automation export paths are canonically contained beneath their configured roots, including ownership markers and symlink/junction checks.
+Each provider-assisted workflow constructs its own exact tool set. Text-only analysis sessions omit both frame-listing and frame-reading tools; builder sessions never receive screenshot tools. Skill output remains provider-neutral: the active analysis provider does not choose the target agent format or placement. After human review, the repository renders both the generic Agent `SKILL.md` and Automation from the exact edited plan without another model call. That deterministic boundary preserves reviewed step order, values, and capabilities instead of accepting new post-review model prose. Installed Skill paths and Automation export paths are canonically contained beneath their configured roots, including ownership markers and symlink/junction checks.
+
+## Artifact format, placement, and delivery
+
+The Agent Skill artifact format and its placement are independent. The artifact is a
+host-neutral `SKILL.md` package; the user chooses the destination before Skill planning:
+
+| Placement ID | Host and scope | Destination root |
+| --- | --- | --- |
+| `copilot-user` | GitHub Copilot, current user | `~/.copilot/skills/<skill-name>/` |
+| `codex-user` | Codex / ChatGPT desktop, current user | `~/.agents/skills/<skill-name>/` |
+| `codex-repository` | Codex, explicitly selected repository | `<repository>/.agents/skills/<skill-name>/` |
+| `export` | Portable/manual compatibility gate | `<selected-folder>/<skill-name>/` |
+
+Codex-targeted and portable Agent Skill packages may also contain deterministic optional
+`agents/openai.yaml` metadata. Its display name, description, and implicit-invocation policy
+help the host present and select the Skill. They do not grant tools, enforce an allowlist,
+confine filesystem reads, or otherwise provide runtime isolation. Runtime permissions remain
+the responsibility of the host that executes the Skill. See the
+[OpenAI Agent Skills documentation](https://learn.chatgpt.com/docs/build-skills) for the
+host discovery and invocation contract. Codex supports explicit selection through `/skills`
+or `$skill-name` and implicit selection from the Skill description; native ChatGPT uses the
+`@` picker for explicit selection.
+
+The renderer sends the selected placement with the build request, but no destination path
+or package bytes cross back into the apply request. After the user finishes editing the full
+plan, a local deterministic preview reports host, scope, canonical destination, operation,
+compatibility, warnings or refusal, and the exact SHA-256 hash and byte count of every file.
+Apply accepts only the opaque, expiring preview ID and first presents a native confirmation.
+A package collision is refused unless its ownership marker proves that Skill Recorder owns
+the exact delivery; owned packages can be updated transactionally. Reveal and removal accept
+only a persisted delivery ID, and removal requires an in-renderer confirmation followed by a
+native confirmation. These controls do not add a post-review provider turn.
+
+## Capability decision — 2026-08-14
+
+| Route | Current evidence | Status and boundary |
+| --- | --- | --- |
+| **A. Standalone Agent Skills** | Deterministic render, preview, ownership, and placement tests pass. An authenticated Codex CLI `0.147.0` smoke used a temporary repository and passed explicit invocation, implicit invocation, negative non-invocation, and structured completion. No user-root write was made. | **Live/local proof for Codex CLI.** Native ChatGPT remains the authoritative manual acceptance gate; it was not mutated or claimed as live-verified. |
+| **B. Codex provider runtime** | The [Codex SDK](https://learn.chatgpt.com/docs/codex-sdk), [App Server](https://learn.chatgpt.com/docs/app-server), and CLI paths were evaluated. The CLI smoke exposed ambient capabilities and could read a synthetic file outside the repository root even under the tested restrictions. No exact custom-tools-only allowlist was found. | **Deferred.** No Codex runtime adapter is composed because the repository cannot prove the same explicit tool surface and read containment as its provider contract. Skill placement targeting Codex does not change this decision. |
+| **C. MCP-backed ChatGPT app** | The [ChatGPT app workflow](https://learn.chatgpt.com/use-cases/chatgpt-apps) requires a separately operated MCP server and may require widget, deployment, authentication, and review work. | **Optional/deferred.** Standalone Agent Skills satisfy the required Codex/ChatGPT delivery path without adding this service boundary. |
 
 ## Provider switching
 
@@ -117,7 +157,6 @@ Unsupported in this version:
 - Responses API;
 - Anthropic's native Messages protocol;
 - Azure OpenAI deployment-specific URL/query conventions;
-- Codex CLI as a provider transport;
 - endpoint redirects;
 - remote plaintext HTTP;
 - automatic provider fallback; and
@@ -126,8 +165,19 @@ Unsupported in this version:
 Deferred:
 
 - additional protocol adapters;
+- Codex CLI, SDK, or App Server as a provider runtime until an exact custom-tools-only surface and required read containment can be demonstrated;
 - network model discovery for custom endpoints;
 - explicit private-network plaintext opt-in; and
 - vendor-specific compatibility profiles.
+
+## Development Preview release blockers
+
+The capability evidence above does not promote this fork beyond **DEVELOPMENT PREVIEW**.
+In addition to live-provider, packaged-platform, signing/notarization, reproducibility, and
+manual-smoke gates described elsewhere, release remains blocked on:
+
+- bounding whole-file decode memory for long audio;
+- pinning Whisper assets to an immutable revision with a reviewed size/SHA manifest; and
+- verifying independently distributed source archives against a published digest.
 
 Configuration and endpoint rules are in [provider-configuration.md](provider-configuration.md). Security boundaries are in [threat-model.md](threat-model.md), and the capture-to-provider path is in [privacy-and-data-flow.md](privacy-and-data-flow.md).
